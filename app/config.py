@@ -1,0 +1,42 @@
+
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+
+
+class Settings(BaseSettings):
+    app_name: str = "ERGO Monitor"
+
+    telegram_bot_token: str = ""
+    telegram_admin_ids: str = ""
+
+    database_path: Path = BASE_DIR / "data" / "monitor.db"
+
+    check_interval_seconds: int = 120
+    request_timeout_seconds: int = 15
+
+    model_config = SettingsConfigDict(
+        env_file=BASE_DIR / ".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    @property
+    def admin_ids(self) -> list[int]:
+        if not self.telegram_admin_ids.strip():
+            return []
+
+        return [
+            int(item.strip())
+            for item in self.telegram_admin_ids.split(",")
+            if item.strip()
+        ]
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
