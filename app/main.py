@@ -8,6 +8,7 @@ from app.config import get_settings
 from app.database import init_db
 from app.bot.handlers import router
 from app.monitors.imou_api import ImouApiClient
+from app.monitors.agent_server import start_agent_server
 from app.monitors.scheduler import (
     create_scheduler,
     run_monitoring_cycle,
@@ -46,6 +47,7 @@ async def main() -> None:
     dispatcher.include_router(router)
 
     scheduler = create_scheduler(client)
+    agent_server = await start_agent_server()
 
     try:
         scheduler.start()
@@ -68,6 +70,7 @@ async def main() -> None:
         if scheduler.running:
             scheduler.shutdown(wait=False)
 
+        await agent_server.cleanup()
 
         await bot.session.close()
 

@@ -12,6 +12,13 @@ from app.registry import (
     create_point,
     delete_point,
     add_camera,
+    set_router_model,
+    get_or_create_agent_token,
+    get_agent_router_statuses,
+    get_agent_last_seen,
+    add_agent_network,
+    list_agent_networks,
+    delete_agent_network,
 )
 from app.monitors.status import (
     get_point_status,
@@ -24,7 +31,7 @@ from app.monitors.imou_api import ImouApiClient
 from aiogram import F
 from aiogram.fsm.context import FSMContext
 
-from app.bot.states import AddPointStates, ImouAuthStates
+from app.bot.states import AddPointStates, ImouAuthStates, AddAgentNetworkStates
 from app.monitors.imou_auth import (
     ImouCredentialsMissing,
     authorize_and_save,
@@ -37,9 +44,10 @@ from app.bot.keyboards import (
     point_devices_keyboard,
     cameras_keyboard,
     camera_detail_keyboard,
-    router_detail_keyboard,
+    point_history_keyboard,
     assign_imou_keyboard,
     confirm_delete_point_keyboard,
+    agent_networks_keyboard,
 )
 from app.monitors.status import get_device_status
 from html import escape
@@ -159,15 +167,31 @@ async def build_point_status_report(points: list[dict]) -> list[str]:
         cameras = await list_cameras(point_id)
         if not cameras:
             lines.append("  Камери не прив’язані.")
-            continue
-        for camera in cameras:
-            event = await get_device_status(point_id, "camera", camera["id"])
-            camera_status = event["status"] if event else "unknown"
+        else:
+            for camera in cameras:
+                event = await get_device_status(point_id, "camera", camera["id"])
+                camera_status = event["status"] if event else "unknown"
+                lines.append(
+                    f"  • {escape(camera['name'])}: "
+                    f"{icon_for(camera_status, '⚪')} <b>{camera_status.upper()}</b>"
+                    + (f" — {escape(event['details'])}" if event and event.get("details") else "")
+                )
+        routers = await list_agent_networks(point_id)
+        statuses = {
+            item["device_ref"]: item for item in await get_agent_router_statuses(point_id)
+        }
+        for ergo in routers:
+            event = statuses.get(f"esp32:{ergo['id']}")
+            status = event["status"] if event else "unknown"
+            details = event["details"] if event else f"{ergo['label']} ({ergo['model']})"
             lines.append(
-                f"  • {escape(camera['name'])}: "
-                f"{icon_for(camera_status, '⚪')} <b>{camera_status.upper()}</b>"
-                + (f" — {escape(event['details'])}" if event and event.get("details") else "")
+                f"  • {escape(details)}: "
+                f"{icon_for(status, '⚪')} <b>{status.upper()}</b>"
             )
+        if not routers:
+            lines.append("  Ergo ще не додані до перевірки ESP32.")
+        elif not await get_agent_last_seen(point_id):
+            lines.append("  ESP32 Ergo агент ще не надсилав звіт.")
     return lines
 
 
@@ -487,6 +511,9 @@ async def point_detail_callback(callback: CallbackQuery):
 
     cameras = await list_cameras(point_id)
     point_status = await get_point_status(point_id)
+    configured_routers = await list_agent_networks(point_id)
+    agent_routers = await get_agent_router_statuses(point_id)
+    agent_last_seen = await get_agent_last_seen(point_id)
     icon_for = {"online": "🟢", "offline": "🔴", "unknown": "⚪"}.get
 
     lines = [
@@ -498,17 +525,34 @@ async def point_detail_callback(callback: CallbackQuery):
         "",
         f"🌐 Зв’язок через Imou: {icon_for(point_status, '⚪')} <b>{point_status.upper()}</b>",
         "Статус об’єкта визначено за доступністю прив’язаних камер.",
+        f"📶 Модель Ergo: {escape(point.get('router_model') or 'Не вказана')}",
     ]
-
-    if point["router_id"]:
-        lines.append(
-            f"Модель: {escape(point['router_model'] or 'Не вказано')}"
-        )
 
     lines.extend([
         "",
         f"📷 <b>Камери ({len(cameras)})</b>",
     ])
+
+    lines.append("\n🔌 <b>Перевірки ESP32 біля Ergo</b>")
+    if configured_routers:
+        status_by_ref = {item["device_ref"]: item for item in agent_routers}
+        for ergo in configured_routers:
+            router_status = status_by_ref.get(f"esp32:{ergo['id']}")
+            status = router_status["status"] if router_status else "unknown"
+            details = (
+                router_status["details"] if router_status
+                else f"{ergo['label']} ({ergo['model']})"
+            )
+            lines.append(
+                f"• {escape(details)} — "
+                f"{icon_for(status, '⚪')} <b>{status.upper()}</b>"
+            )
+        if agent_last_seen:
+            lines.append(f"Останній звіт: {escape(agent_last_seen)} UTC")
+        else:
+            lines.append("Плата ще не надсилала звіт.")
+    else:
+        lines.append("Ergo ще не додані до перевірки ESP32.")
 
     if cameras:
         for camera in cameras:
@@ -525,12 +569,185 @@ async def point_detail_callback(callback: CallbackQuery):
         "\n".join(lines),
         reply_markup=point_devices_keyboard(
             point_id=point_id,
-            has_router=bool(point["router_id"]),
             has_cameras=bool(cameras),
         ),
         parse_mode="HTML",
     )
 
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("agent_setup:"))
+async def agent_setup_callback(callback: CallbackQuery):
+    if callback.from_user.id not in get_settings().admin_ids:
+        await callback.answer("⛔ Немає доступу.", show_alert=True)
+        return
+    settings = get_settings()
+    if not settings.agent_public_url.startswith("https://"):
+        await callback.answer(
+            "Задайте публічний HTTPS URL агента в AGENT_PUBLIC_URL.", show_alert=True
+        )
+        return
+    try:
+        point_id = int(callback.data.split(":", 1)[1])
+        point = next((p for p in await list_points() if p["point_id"] == point_id), None)
+        if not point:
+            await callback.answer("Об’єкт не знайдено.", show_alert=True)
+            return
+        token = await get_or_create_agent_token(point_id)
+        await callback.message.answer(
+            f"Налаштування ESP32 для об’єкта «{escape(point['point_name'])}»\n\n"
+            "Це потрібно виконати один раз після прошивання агента. У "
+            "<code>config.py</code> внесіть адресу, токен і початкову Wi-Fi мережу. "
+            "Це потрібно лише для першого підключення. Додайте її як перший Ergo "
+            "через бота: після синхронізації плата братиме список і порядок Ergo з "
+            "бота. Наступні Ergo додавайте там же без перепрошивання.\n\n"
+            f"<code>MONITOR_URL = {escape(settings.agent_public_url.rstrip('/'))}\n"
+            f"SITE_TOKEN = {escape(token)}</code>\n\n"
+            "Пароль, який вводите в боті, зберігається в базі монітора. Не додавайте "
+            "config.py або ca.pem до Git.",
+            parse_mode="HTML",
+        )
+        await callback.answer()
+    except (ValueError, TypeError):
+        await callback.answer("Некоректний ID об’єкта.", show_alert=True)
+
+
+@router.callback_query(F.data.startswith("agent_networks:"))
+async def agent_networks_callback(callback: CallbackQuery):
+    if callback.from_user.id not in get_settings().admin_ids:
+        await callback.answer("⛔ Немає доступу.", show_alert=True)
+        return
+    try:
+        point_id = int(callback.data.split(":", 1)[1])
+        networks = await list_agent_networks(point_id)
+        text = "📶 <b>Ergo, які ESP32 перевіряє для цього об’єкта</b>"
+        if networks:
+            text += "\n\n" + "\n".join(
+                f"• {escape(item['label'])} — {escape(item['model'])} "
+                f"(SSID: {escape(item['ssid'])})"
+                for item in networks
+            )
+        else:
+            text += "\n\nЩе не додано жодного Ergo."
+        await callback.message.edit_text(
+            text,
+            reply_markup=agent_networks_keyboard(point_id, networks),
+            parse_mode="HTML",
+        )
+        await callback.answer()
+    except (ValueError, TypeError):
+        await callback.answer("Некоректний ID об’єкта.", show_alert=True)
+
+
+@router.callback_query(F.data.startswith("agent_network_add:"))
+async def agent_network_add_callback(callback: CallbackQuery, state: FSMContext):
+    if callback.from_user.id not in get_settings().admin_ids:
+        await callback.answer("⛔ Немає доступу.", show_alert=True)
+        return
+    try:
+        point_id = int(callback.data.split(":", 1)[1])
+        point = next((p for p in await list_points() if p["point_id"] == point_id), None)
+        if not point:
+            await callback.answer("Об’єкт не знайдено.", show_alert=True)
+            return
+        if len(await list_agent_networks(point_id)) >= 5:
+            await callback.answer("Можна додати максимум 5 Ergo на об’єкт.", show_alert=True)
+            return
+        await state.clear()
+        await state.update_data(point_id=point_id)
+        await state.set_state(AddAgentNetworkStates.label)
+        await callback.message.answer("Вкажіть назву цього Ergo (наприклад, «Основний»).")
+        await callback.answer()
+    except (ValueError, TypeError):
+        await callback.answer("Некоректний ID об’єкта.", show_alert=True)
+
+
+@router.callback_query(F.data.startswith("agent_network_delete:"))
+async def agent_network_delete_callback(callback: CallbackQuery):
+    if callback.from_user.id not in get_settings().admin_ids:
+        await callback.answer("⛔ Немає доступу.", show_alert=True)
+        return
+    try:
+        _, point_id_raw, network_id = callback.data.split(":", 2)
+        point_id = int(point_id_raw)
+        await delete_agent_network(point_id, network_id)
+        networks = await list_agent_networks(point_id)
+        text = "📶 <b>Ergo, які ESP32 перевіряє для цього об’єкта</b>"
+        if networks:
+            text += "\n\n" + "\n".join(
+                f"• {escape(item['label'])} — {escape(item['model'])} "
+                f"(SSID: {escape(item['ssid'])})"
+                for item in networks
+            )
+        else:
+            text += "\n\nЩе не додано жодного Ergo."
+        await callback.message.edit_text(
+            text,
+            reply_markup=agent_networks_keyboard(point_id, networks),
+            parse_mode="HTML",
+        )
+        await callback.answer("Ergo видалено. Плата отримає зміни під час наступного зв’язку.")
+    except (ValueError, TypeError):
+        await callback.answer("Некоректні дані.", show_alert=True)
+
+
+@router.callback_query(F.data.startswith("point_history:"))
+async def point_history_callback(callback: CallbackQuery):
+    if callback.from_user.id not in get_settings().admin_ids:
+        await callback.answer("⛔ Немає доступу.", show_alert=True)
+        return
+    try:
+        point_id = int(callback.data.split(":", 1)[1])
+    except (ValueError, AttributeError):
+        await callback.answer("Некоректний ID об’єкта.", show_alert=True)
+        return
+
+    point = next((p for p in await list_points() if p["point_id"] == point_id), None)
+    if not point:
+        await callback.answer("Об’єкт не знайдено.", show_alert=True)
+        return
+
+    cameras = {str(c["id"]): c["name"] for c in await list_cameras(point_id)}
+    history = await get_status_history(point_id, limit=20)
+    lines = [f"📜 <b>Історія об’єкта «{escape(point['point_name'])}»</b>", ""]
+    if not history:
+        lines.append("Перевірок ще немає. Натисніть «Перевірити зараз», щоб отримати перші записи.")
+    else:
+        icons = {"online": "🟢", "offline": "🔴", "unknown": "⚪"}
+        for event in history:
+            device = (
+                f"Камера {cameras.get(str(event['device_ref']), '#' + str(event['device_ref']))}"
+                if event["device_type"] == "camera"
+                else "Ergo"
+            )
+            line = (
+                f"{icons.get(event['status'], '⚪')} <b>{device}</b> — "
+                f"{event['status'].upper()} · {escape(event['checked_at'])} UTC"
+            )
+            if event.get("details"):
+                line += f"\n  {escape(event['details'])}"
+            lines.append(line)
+
+    chunks: list[str] = []
+    current: list[str] = []
+    size = 0
+    for line in lines:
+        if current and size + len(line) + 1 > 3800:
+            chunks.append("\n".join(current))
+            current, size = [], 0
+        current.append(line)
+        size += len(line) + 1
+    if current:
+        chunks.append("\n".join(current))
+
+    await callback.message.edit_text(
+        chunks[0],
+        reply_markup=point_history_keyboard(point_id),
+        parse_mode="HTML",
+    )
+    for chunk in chunks[1:]:
+        await callback.message.answer(chunk, parse_mode="HTML")
     await callback.answer()
 
 
@@ -580,53 +797,28 @@ async def assign_camera_callback(callback: CallbackQuery):
         logger.exception("Could not assign Imou camera")
         await callback.answer(f"Не вдалося прив’язати камеру: {type(exc).__name__}", show_alert=True)
 
-@router.callback_query(F.data.startswith("router:"))
-async def router_detail_callback(callback: CallbackQuery):
+@router.callback_query(F.data.startswith("router_model:"))
+async def router_model_callback(callback: CallbackQuery, state: FSMContext):
     if callback.from_user.id not in get_settings().admin_ids:
         await callback.answer("⛔ Немає доступу.", show_alert=True)
         return
-
     try:
         point_id = int(callback.data.split(":", 1)[1])
     except (ValueError, AttributeError):
-        await callback.answer("Некоректний ID об'єкта.", show_alert=True)
+        await callback.answer("Некоректний ID об’єкта.", show_alert=True)
         return
-
-    points = await list_points()
-
-    point = next(
-        (p for p in points if p["point_id"] == point_id),
-        None,
-    )
-
+    point = next((p for p in await list_points() if p["point_id"] == point_id), None)
     if not point:
-        await callback.answer("Об'єкт не знайдено.", show_alert=True)
+        await callback.answer("Об’єкт не знайдено.", show_alert=True)
         return
-
-    if not point["router_id"]:
-        await callback.answer(
-            "Для цього об'єкта роутер не зареєстрований.",
-            show_alert=True,
-        )
-        return
-
-    text = (
-        "📶 <b>Інформація про роутер</b>\n\n"
-        f"📍 Об'єкт: <b>{escape(point['point_name'])}</b>\n"
-        f"🆔 ID об'єкта: <code>{point_id}</code>\n\n"
-        f"Назва: {escape(point['router_name'])}\n"
-        f"Модель: {escape(point['router_model'] or 'Не вказано')}\n"
-        f"IP: <code>{escape(point['management_ip'] or 'Не вказано')}</code>\n\n"
-        "📊 Статус: ⚪ UNKNOWN\n"
-        "ℹ️ Перевірка зв'язку ще не налаштована."
-    )
-
-    await callback.message.edit_text(
-        text,
-        reply_markup=router_detail_keyboard(point_id),
+    await state.clear()
+    await state.update_data(point_id=point_id)
+    await state.set_state(AddPointStates.ergo_model)
+    await callback.message.answer(
+        f"Вкажіть модель Ergo для об’єкта «{escape(point['point_name'])}». "
+        "Якщо модель невідома, надішліть дефіс (-).",
         parse_mode="HTML",
     )
-
     await callback.answer()
 
 @router.callback_query(F.data.startswith("cameras:"))
@@ -751,6 +943,80 @@ async def addpoint_name(
     )
 
 
+@router.message(AddAgentNetworkStates.label)
+async def agent_network_label_handler(message: Message, state: FSMContext):
+    if message.from_user.id not in get_settings().admin_ids:
+        await state.clear()
+        return
+    label = (message.text or "").strip()
+    if not label or len(label) > 50:
+        await message.answer("Вкажіть назву довжиною до 50 символів.")
+        return
+    await state.update_data(label=label)
+    await state.set_state(AddAgentNetworkStates.model)
+    await message.answer("Вкажіть модель Ergo (або дефіс, якщо невідома).")
+
+
+@router.message(AddAgentNetworkStates.model)
+async def agent_network_model_handler(message: Message, state: FSMContext):
+    if message.from_user.id not in get_settings().admin_ids:
+        await state.clear()
+        return
+    model = (message.text or "").strip()
+    if not model or len(model) > 100:
+        await message.answer("Вкажіть модель довжиною до 100 символів або дефіс.")
+        return
+    await state.update_data(model="Не вказана" if model == "-" else model)
+    await state.set_state(AddAgentNetworkStates.ssid)
+    await message.answer("Вкажіть назву Wi-Fi мережі (SSID).")
+
+
+@router.message(AddAgentNetworkStates.ssid)
+async def agent_network_ssid_handler(message: Message, state: FSMContext):
+    if message.from_user.id not in get_settings().admin_ids:
+        await state.clear()
+        return
+    ssid = (message.text or "").strip()
+    if not ssid or len(ssid.encode("utf-8")) > 32:
+        await message.answer("SSID має містити від 1 до 32 байтів.")
+        return
+    await state.update_data(ssid=ssid)
+    await state.set_state(AddAgentNetworkStates.password)
+    await message.answer("Надішліть пароль Wi-Fi. Повідомлення буде видалене після отримання.")
+
+
+@router.message(AddAgentNetworkStates.password)
+async def agent_network_password_handler(message: Message, state: FSMContext):
+    password = message.text or ""
+    try:
+        await message.delete()
+    except Exception:
+        logger.info("Could not delete submitted Ergo Wi-Fi password")
+    if message.from_user.id not in get_settings().admin_ids:
+        await state.clear()
+        return
+    if not 8 <= len(password.encode("utf-8")) <= 63:
+        await message.answer("Пароль Wi-Fi має містити від 8 до 63 байтів. Надішліть його ще раз.")
+        return
+
+    data = await state.get_data()
+    try:
+        await add_agent_network(
+            data["point_id"], data["label"], data["model"], data["ssid"], password
+        )
+        await get_or_create_agent_token(data["point_id"])
+        await state.clear()
+        await message.answer(
+            f"✅ Ergo «{escape(data['label'])}» додано. ESP32 завантажить його "
+            "налаштування під час наступного зв’язку із сервером. Перепрошивати "
+            "плату не потрібно."
+        )
+    except Exception:
+        await state.clear()
+        logger.exception("Failed to save Ergo network")
+        await message.answer("❌ Не вдалося зберегти Ergo. Перевірте журнал програми.")
+
+
 @router.message(AddPointStates.location)
 async def addpoint_location(
     message: Message,
@@ -791,32 +1057,54 @@ async def addpoint_notes(
     if notes == "-":
         notes = ""
 
-    try:
-        point_id = await create_point(
-            name=data["name"],
-            location=data["location"],
-            notes=notes,
-        )
+    await state.update_data(notes=notes)
+    await state.set_state(AddPointStates.ergo_model)
+    await message.answer(
+        "📶 Вкажіть модель роутера Ergo для цього об’єкта.\n"
+        "Якщо модель невідома, введіть дефіс (-)."
+    )
 
+
+@router.message(AddPointStates.ergo_model)
+async def ergo_model_handler(message: Message, state: FSMContext):
+    model = (message.text or "").strip()
+    if not model or len(model) > 100:
+        await message.answer("Вкажіть модель до 100 символів або дефіс (-).")
+        return
+    if model == "-":
+        model = "Не вказана"
+
+    data = await state.get_data()
+
+    try:
+        point_id = data.get("point_id")
+        if point_id:
+            await set_router_model(point_id, model)
+            message_text = f"✅ Модель Ergo оновлено: <b>{escape(model)}</b>."
+        else:
+            point_id = await create_point(
+                name=data["name"],
+                location=data["location"],
+                notes=data.get("notes"),
+            )
+            await set_router_model(point_id, model)
+            message_text = (
+                "✅ <b>Об’єкт створено!</b>\n\n"
+                f"📍 Назва: {escape(data['name'])}\n"
+                f"📶 Модель Ergo: {escape(model)}\n"
+                f"🆔 ID: <code>{point_id}</code>\n\n"
+                "Камери Imou можна прив’язати з картки об’єкта."
+            )
         await state.clear()
         await message.answer(
-            "✅ <b>Об'єкт створено!</b>\n\n"
-            f"📍 Назва: {escape(data['name'])}\n"
-            f"🆔 ID: <code>{point_id}</code>\n\n"
-            "ERGO та інтернет перевірятимуться автоматично. "
-            "Камери Imou можна прив’язати з картки об’єкта.",
+            message_text,
             parse_mode="HTML",
             reply_markup=main_menu_keyboard(),
         )
-
     except Exception:
         await state.clear()
-        logger.exception("Failed to create monitoring point")
-
-        await message.answer(
-            "❌ Не вдалося створити об'єкт. "
-            "Перевір журнал програми."
-        )
+        logger.exception("Failed to save ERGO model or create object")
+        await message.answer("❌ Не вдалося зберегти об’єкт або модель Ergo.")
 
 @router.message(Command("cancel"))
 @router.message(F.text == "❌ Скасувати")

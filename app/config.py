@@ -15,6 +15,10 @@ class Settings(BaseSettings):
     imou_app_secret: str = ""
     imou_api_base_url: str = "https://openapi-fk.easy4ip.com"
     imou_credentials_path: Path = BASE_DIR / "data" / "imou_credentials.json"
+    agent_public_url: str = ""
+    agent_listen_host: str = "127.0.0.1"
+    agent_listen_port: int = 8081
+    agent_interval_seconds: int = 600
     telegram_bot_token: str = ""
     telegram_admin_ids: str = ""
 

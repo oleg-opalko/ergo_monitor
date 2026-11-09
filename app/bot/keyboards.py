@@ -55,11 +55,34 @@ def point_detail_keyboard() -> InlineKeyboardMarkup:
 
 def point_devices_keyboard(
     point_id: int,
-    has_router: bool,
     has_cameras: bool,
 ) -> InlineKeyboardMarkup:
     keyboard = []
 
+    keyboard.append([
+        InlineKeyboardButton(
+            text="📶 Модель Ergo",
+            callback_data=f"router_model:{point_id}",
+        )
+    ])
+    keyboard.append([
+        InlineKeyboardButton(
+            text="➕ Додати Ergo для перевірки",
+            callback_data=f"agent_network_add:{point_id}",
+        )
+    ])
+    keyboard.append([
+        InlineKeyboardButton(
+            text="📶 Налаштовані Ergo",
+            callback_data=f"agent_networks:{point_id}",
+        )
+    ])
+    keyboard.append([
+        InlineKeyboardButton(
+            text="🔌 Налаштувати ESP32 агент",
+            callback_data=f"agent_setup:{point_id}",
+        )
+    ])
     keyboard.append([
         InlineKeyboardButton(
             text="➕ Додати камеру з Imou",
@@ -72,14 +95,6 @@ def point_devices_keyboard(
             callback_data=f"point_delete:{point_id}",
         )
     ])
-
-    if has_router:
-        keyboard.append([
-            InlineKeyboardButton(
-                text="📶 Роутер",
-                callback_data=f"router:{point_id}",
-            )
-        ])
 
     if has_cameras:
         keyboard.append([
@@ -103,6 +118,26 @@ def point_devices_keyboard(
         )
     ])
 
+    return InlineKeyboardMarkup(inline_keyboard=keyboard)
+
+
+def agent_networks_keyboard(
+    point_id: int, networks: list[dict]
+) -> InlineKeyboardMarkup:
+    keyboard = [
+        [InlineKeyboardButton(
+            text=f"🗑 {item['label']}",
+            callback_data=f"agent_network_delete:{point_id}:{item['id']}",
+        )]
+        for item in networks
+    ]
+    keyboard.append([InlineKeyboardButton(
+        text="➕ Додати Ergo",
+        callback_data=f"agent_network_add:{point_id}",
+    )])
+    keyboard.append([InlineKeyboardButton(
+        text="⬅️ До об’єкта", callback_data=f"point:{point_id}"
+    )])
     return InlineKeyboardMarkup(inline_keyboard=keyboard)
 
 
@@ -155,29 +190,12 @@ def camera_detail_keyboard(point_id: int) -> InlineKeyboardMarkup:
         ]
     )
 
-def router_detail_keyboard(point_id: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text="🔄 Перевірити роутер",
-                    callback_data=f"router_check:{point_id}",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="📜 Історія роутера",
-                    callback_data=f"router_history:{point_id}",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="⬅️ До об'єкта",
-                    callback_data=f"point:{point_id}",
-                )
-            ],
-        ]
-    )
+def point_history_keyboard(point_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text="⬅️ До об’єкта", callback_data=f"point:{point_id}"
+        )]
+    ])
 
 
 def assign_imou_keyboard(point_id: int, devices: list[dict]) -> InlineKeyboardMarkup:

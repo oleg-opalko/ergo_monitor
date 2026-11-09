@@ -44,6 +44,24 @@ CREATE TABLE IF NOT EXISTS cameras (
         REFERENCES points(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS site_agents (
+    point_id INTEGER PRIMARY KEY,
+    token TEXT NOT NULL UNIQUE,
+    last_seen TEXT,
+    FOREIGN KEY (point_id) REFERENCES points(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS agent_networks (
+    id TEXT PRIMARY KEY,
+    point_id INTEGER NOT NULL,
+    label TEXT NOT NULL,
+    model TEXT NOT NULL,
+    ssid TEXT NOT NULL,
+    password TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (point_id) REFERENCES points(id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS status_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     point_id INTEGER NOT NULL,

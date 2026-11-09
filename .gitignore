@@ -5,6 +5,8 @@ __pycache__/
 .DS_Store
 data/imou_credentials.json
 data/imou_credentials.json.tmp
+agent/config.py
+agent/ca.pem
 
 # C extensions
 *.so
