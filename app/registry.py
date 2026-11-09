@@ -27,6 +27,13 @@ async def create_point(
         return cursor.lastrowid
 
 
+async def delete_point(point_id: int) -> bool:
+    async with get_connection() as db:
+        cursor = await db.execute("DELETE FROM points WHERE id = ?", (point_id,))
+        await db.commit()
+        return cursor.rowcount == 1
+
+
 async def add_router(
     point_id: int,
     name: str,
@@ -170,3 +177,24 @@ async def record_status(
         await db.commit()
 
         return cursor.lastrowid
+
+async def list_active_cameras() -> list[dict[str, Any]]:
+    async with get_connection() as db:
+        cursor = await db.execute(
+            """
+            SELECT
+                c.id AS camera_id,
+                c.point_id,
+                c.name AS camera_name,
+                c.model,
+                c.imou_device_id
+            FROM cameras c
+            JOIN points p ON p.id = c.point_id
+            WHERE c.is_active = 1
+              AND p.is_active = 1
+            ORDER BY c.point_id, c.id
+            """
+        )
+
+        rows = await cursor.fetchall()
+        return [dict(row) for row in rows]

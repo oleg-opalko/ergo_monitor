@@ -1,0 +1,831 @@
+
+import logging
+
+from aiogram import Router
+from aiogram.filters import Command, CommandObject
+from aiogram.types import Message, CallbackQuery
+
+from app.config import get_settings
+from app.registry import (
+    list_points,
+    list_cameras,
+    create_point,
+    delete_point,
+    add_camera,
+)
+from app.monitors.status import (
+    get_point_status,
+    get_status_history,
+)
+from app.monitors.scheduler import run_monitoring_cycle
+from app.monitors.imou import ImouClient
+from app.monitors.imou_api import ImouApiClient
+
+from aiogram import F
+from aiogram.fsm.context import FSMContext
+
+from app.bot.states import AddPointStates, ImouAuthStates
+from app.monitors.imou_auth import (
+    ImouCredentialsMissing,
+    authorize_and_save,
+    get_valid_credentials,
+)
+
+from app.bot.keyboards import (
+    main_menu_keyboard,
+    points_keyboard,
+    point_devices_keyboard,
+    cameras_keyboard,
+    camera_detail_keyboard,
+    router_detail_keyboard,
+    assign_imou_keyboard,
+    confirm_delete_point_keyboard,
+)
+from app.monitors.status import get_device_status
+from html import escape
+
+
+router = Router()
+logger = logging.getLogger(__name__)
+
+
+def is_admin(message: Message) -> bool:
+    settings = get_settings()
+
+    return (
+        message.from_user is not None
+        and message.from_user.id in settings.admin_ids
+    )
+
+
+async def deny_access(message: Message) -> bool:
+    if not is_admin(message):
+        await message.answer("⛔ У вас немає доступу до цієї команди.")
+        return True
+
+    return False
+
+
+@router.message(Command("start"))
+async def start_handler(message: Message, state: FSMContext):
+    if await deny_access(message):
+        return
+
+    await state.clear()
+    try:
+        await get_valid_credentials()
+    except ImouCredentialsMissing:
+        if message.chat.type != "private":
+            await message.answer(
+                "Для безпечного введення App Secret запустіть бота в приватному чаті."
+            )
+            return
+        await state.set_state(ImouAuthStates.app_id)
+        await message.answer(
+            "Щоб під’єднати Imou Life, надішліть App ID з Imou Open Platform."
+        )
+        return
+    except Exception as exc:
+        logger.warning("Imou token refresh failed: %s", type(exc).__name__)
+        await message.answer(
+            "Не вдалося оновити токен Imou. Перевірте інтернет-з’єднання та "
+            "налаштування Imou, потім повторіть /start."
+        )
+        return
+
+    await message.answer(
+        "🖥 <b>ERGO MONITORING</b>\n\n"
+        "Вітаю в системі моніторингу!\n\n"
+        "Оберіть потрібну дію в меню нижче.",
+        reply_markup=main_menu_keyboard(),
+        parse_mode="HTML",
+    )
+
+
+@router.message(ImouAuthStates.app_id)
+async def imou_app_id_handler(message: Message, state: FSMContext):
+    app_id = (message.text or "").strip()
+    if not app_id or len(app_id) > 200:
+        await message.answer("Надішліть коректний App ID.")
+        return
+    await state.update_data(app_id=app_id)
+    await state.set_state(ImouAuthStates.app_secret)
+    await message.answer(
+        "Тепер надішліть App Secret. Повідомлення буде видалене після отримання."
+    )
+
+
+@router.message(ImouAuthStates.app_secret)
+async def imou_app_secret_handler(message: Message, state: FSMContext):
+    app_secret = (message.text or "").strip()
+    try:
+        await message.delete()
+    except Exception:
+        logger.info("Could not delete the submitted Imou secret message")
+    if not app_secret or len(app_secret) > 500:
+        await state.clear()
+        await message.answer("Некоректний App Secret. Запустіть /start і спробуйте знову.")
+        return
+
+    data = await state.get_data()
+    await state.clear()
+    try:
+        expires_in = await authorize_and_save(data["app_id"], app_secret)
+    except Exception as exc:
+        logger.warning("Imou authorization failed: %s", type(exc).__name__)
+        await message.answer(
+            "Не вдалося авторизуватися в Imou Life. Перевірте App ID, App Secret "
+            "і центр обробки даних, потім повторіть /start."
+        )
+        return
+
+    await message.answer(
+        "✅ Imou Life під’єднано. Токен збережено й буде оновлюватися автоматично "
+        f"(діє приблизно {max(1, expires_in // 3600)} год.).",
+        reply_markup=main_menu_keyboard(),
+    )
+
+
+async def build_point_status_report(points: list[dict]) -> list[str]:
+    icon_for = {"online": "🟢", "offline": "🔴", "unknown": "⚪"}.get
+    lines: list[str] = []
+    for point in points:
+        point_id = point["point_id"]
+        status = await get_point_status(point_id)
+        lines.append(
+            f"📍 <b>{escape(point['point_name'])}</b> — "
+            f"зв’язок через Imou: {icon_for(status, '⚪')} <b>{status.upper()}</b>"
+        )
+        cameras = await list_cameras(point_id)
+        if not cameras:
+            lines.append("  Камери не прив’язані.")
+            continue
+        for camera in cameras:
+            event = await get_device_status(point_id, "camera", camera["id"])
+            camera_status = event["status"] if event else "unknown"
+            lines.append(
+                f"  • {escape(camera['name'])}: "
+                f"{icon_for(camera_status, '⚪')} <b>{camera_status.upper()}</b>"
+                + (f" — {escape(event['details'])}" if event and event.get("details") else "")
+            )
+    return lines
+
+
+@router.message(Command("status"))
+@router.message(F.text == "📊 Стан системи")
+async def status_handler(message: Message, imou_client: ImouClient):
+    if await deny_access(message):
+        return
+
+    points = await list_points()
+    if not points:
+        await message.answer("📭 Поки немає зареєстрованих об’єктів.")
+        return
+
+    await message.answer("🔄 Оновлюю статус камер через Imou...")
+    try:
+        await run_monitoring_cycle(imou_client)
+    except Exception:
+        logger.exception("System status check failed")
+        await message.answer("❌ Не вдалося перевірити камери через Imou.")
+        return
+
+    online = 0
+    offline = 0
+    unknown = 0
+
+    for point in points:
+        status = await get_point_status(point["point_id"])
+
+        if status == "online":
+            online += 1
+        elif status == "offline":
+            offline += 1
+        else:
+            unknown += 1
+
+    lines = [
+        "📊 <b>Стан системи після перевірки Imou</b>",
+        f"Об’єктів: {len(points)} | 🟢 {online} | 🔴 {offline} | ⚪ {unknown}",
+        f"Інтервал автоматичної перевірки: {get_settings().check_interval_seconds // 60} хвилин",
+        "",
+    ]
+    lines.extend(await build_point_status_report(points))
+    text = "\n".join(lines)
+    for start in range(0, len(text), 4000):
+        await message.answer(text[start:start + 4000], parse_mode="HTML")
+
+
+@router.message(Command("devices"))
+@router.message(F.text == "📡 Пристрої")
+async def devices_handler(message: Message):
+    if await deny_access(message):
+        return
+
+    points = await list_points()
+
+    if not points:
+        await message.answer("📭 Пристроїв поки немає.")
+        return
+
+    lines = ["📡 <b>Реєстр пристроїв</b>\n"]
+
+    for point in points:
+        status = await get_point_status(point["point_id"])
+
+        status_icon = {
+            "online": "🟢",
+            "offline": "🔴",
+            "unknown": "⚪",
+        }.get(status, "⚪")
+
+        lines.append(
+            f"\n📍 <b>{point['point_name']}</b>\n"
+            f"ID точки: {point['point_id']}\n"
+            f"Місце: {point['location'] or 'Не вказано'}\n"
+            f"Стан: {status_icon} {status.upper()}"
+        )
+
+        if point["router_id"]:
+            lines.append(
+                f"📶 Роутер: {point['router_name']}"
+                f" ({point['router_model']})"
+            )
+        else:
+            lines.append("📶 Роутер: не зареєстрований")
+
+        cameras = await list_cameras(point["point_id"])
+
+        lines.append(f"📷 Камер: {len(cameras)}")
+
+        for camera in cameras:
+            lines.append(
+                f"  • {camera['name']} — "
+                f"{camera['model'] or 'модель не вказана'}"
+            )
+
+    # Telegram обмежує довжину одного повідомлення.
+    text = "\n".join(lines)
+
+    for start in range(0, len(text), 4000):
+        await message.answer(
+            text[start:start + 4000],
+            parse_mode="HTML",
+        )
+
+
+async def load_imou_devices():
+    client = ImouApiClient()
+    return await client.list_devices()
+
+
+@router.message(Command("check"))
+@router.message(F.text == "🔄 Перевірити зараз")
+async def check_handler(
+    message: Message,
+    imou_client: ImouClient,
+):
+    if await deny_access(message):
+        return
+
+    await message.answer("🔄 Перевіряю прив’язані камери через Imou...")
+
+    try:
+        await run_monitoring_cycle(imou_client)
+        points = await list_points()
+        lines = ["✅ <b>Перевірку завершено</b>", ""]
+        lines.extend(await build_point_status_report(points))
+        text = "\n".join(lines)
+        for start in range(0, len(text), 4000):
+            await message.answer(text[start:start + 4000], parse_mode="HTML")
+    except Exception:
+        logger.exception("Manual monitoring failed")
+        await message.answer("❌ Під час перевірки виникла помилка.")
+
+
+@router.message(Command("history"))
+@router.message(F.text == "📜 Історія подій")
+async def history_handler(
+    message: Message,
+    command: CommandObject | None = None,
+):
+    if await deny_access(message):
+        return
+
+    points = await list_points()
+
+    if not points:
+        await message.answer("📭 Історія поки порожня.")
+        return
+
+    if command and command.args:
+        try:
+            point_id = int(command.args.strip())
+        except ValueError:
+            await message.answer(
+                "Використання: /history або /history 1"
+            )
+            return
+
+        selected = [
+            point for point in points
+            if point["point_id"] == point_id
+        ]
+
+        if not selected:
+            await message.answer("❌ Точку з таким ID не знайдено.")
+            return
+
+        points = selected
+
+    lines = ["📜 <b>Історія перевірок</b>\n"]
+
+    for point in points:
+        history = await get_status_history(
+            point["point_id"],
+            limit=10,
+        )
+
+        lines.append(
+            f"\n📍 <b>{point['point_name']}</b>"
+        )
+
+        if not history:
+            lines.append("Немає записів.")
+            continue
+
+        for event in history:
+            icon = {
+                "online": "🟢",
+                "offline": "🔴",
+                "unknown": "⚪",
+            }.get(event["status"], "⚪")
+
+            lines.append(
+                f"{icon} {event['device_type']} "
+                f"#{event['device_ref']} — "
+                f"{event['status'].upper()}\n"
+                f"   {event['checked_at']}"
+            )
+
+    text = "\n".join(lines)
+
+    for start in range(0, len(text), 4000):
+        await message.answer(
+            text[start:start + 4000],
+            parse_mode="HTML",
+        )
+
+
+@router.message(Command("points"))
+@router.message(F.text == "📍 Мої об'єкти")
+async def points_handler(message: Message):
+    if await deny_access(message):
+        return
+
+    points = await list_points()
+
+    if not points:
+        await message.answer(
+            "📭 Зареєстрованих об'єктів поки немає.\n"
+            "Створи перший об'єкт командою /addpoint."
+        )
+        return
+
+    await message.answer(
+        "📍 <b>Мої об'єкти</b>\n\n"
+        "Оберіть об'єкт для перегляду інформації:",
+        reply_markup=points_keyboard(points),
+        parse_mode="HTML",
+    )
+
+@router.callback_query(F.data == "points:list")
+async def points_list_callback(callback: CallbackQuery):
+    if callback.from_user.id not in get_settings().admin_ids:
+        await callback.answer("⛔ Немає доступу.", show_alert=True)
+        return
+
+    points = await list_points()
+
+    if not points:
+        await callback.answer("Об'єктів поки немає.")
+        return
+
+    await callback.message.edit_text(
+        "📍 <b>Мої об'єкти</b>\n\n"
+        "Оберіть об'єкт для перегляду інформації:",
+        reply_markup=points_keyboard(points),
+        parse_mode="HTML",
+    )
+
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("point_delete:"))
+async def point_delete_prompt_callback(callback: CallbackQuery):
+    if callback.from_user.id not in get_settings().admin_ids:
+        await callback.answer("⛔ Немає доступу.", show_alert=True)
+        return
+    try:
+        point_id = int(callback.data.split(":", 1)[1])
+    except (ValueError, AttributeError):
+        await callback.answer("Некоректний ID об’єкта.", show_alert=True)
+        return
+    point = next((p for p in await list_points() if p["point_id"] == point_id), None)
+    if not point:
+        await callback.answer("Об’єкт уже видалений.", show_alert=True)
+        return
+    await callback.message.edit_text(
+        f"Видалити об’єкт <b>{escape(point['point_name'])}</b>?\n\n"
+        "Разом із ним буде видалено прив’язані камери та історію статусів. "
+        "Цю дію не можна скасувати.",
+        reply_markup=confirm_delete_point_keyboard(point_id),
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("point_delete_confirm:"))
+async def point_delete_confirm_callback(callback: CallbackQuery):
+    if callback.from_user.id not in get_settings().admin_ids:
+        await callback.answer("⛔ Немає доступу.", show_alert=True)
+        return
+    try:
+        point_id = int(callback.data.split(":", 1)[1])
+    except (ValueError, AttributeError):
+        await callback.answer("Некоректний ID об’єкта.", show_alert=True)
+        return
+    if not await delete_point(point_id):
+        await callback.answer("Об’єкт уже видалений.", show_alert=True)
+        return
+    await callback.message.edit_text("✅ Об’єкт і всі прив’язані пристрої видалено.")
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("point:"))
+async def point_detail_callback(callback: CallbackQuery):
+    if callback.from_user.id not in get_settings().admin_ids:
+        await callback.answer("⛔ Немає доступу.", show_alert=True)
+        return
+
+    try:
+        point_id = int(callback.data.split(":", 1)[1])
+    except (ValueError, AttributeError):
+        await callback.answer("Некоректний ID об'єкта.", show_alert=True)
+        return
+
+    points = await list_points()
+
+    point = next(
+        (p for p in points if p["point_id"] == point_id),
+        None,
+    )
+
+    if not point:
+        await callback.answer("Об'єкт не знайдено.", show_alert=True)
+        return
+
+    cameras = await list_cameras(point_id)
+    point_status = await get_point_status(point_id)
+    icon_for = {"online": "🟢", "offline": "🔴", "unknown": "⚪"}.get
+
+    lines = [
+        f"📍 <b>{escape(point['point_name'])}</b>",
+        "",
+        f"🆔 ID: <code>{point_id}</code>",
+        f"🌍 Місце: {escape(point['location'] or 'Не вказано')}",
+        f"🏢 Опис: {escape(point.get('notes') or 'Не вказано')}",
+        "",
+        f"🌐 Зв’язок через Imou: {icon_for(point_status, '⚪')} <b>{point_status.upper()}</b>",
+        "Статус об’єкта визначено за доступністю прив’язаних камер.",
+    ]
+
+    if point["router_id"]:
+        lines.append(
+            f"Модель: {escape(point['router_model'] or 'Не вказано')}"
+        )
+
+    lines.extend([
+        "",
+        f"📷 <b>Камери ({len(cameras)})</b>",
+    ])
+
+    if cameras:
+        for camera in cameras:
+            camera_check = await get_device_status(point_id, "camera", camera["id"])
+            camera_status = camera_check["status"] if camera_check else "unknown"
+            lines.append(
+                f"\n• <b>{escape(camera['name'])}</b>\n"
+                f"  Imou: {icon_for(camera_status, '⚪')} <b>{camera_status.upper()}</b>"
+            )
+    else:
+        lines.append("Камери не зареєстровані.")
+
+    await callback.message.edit_text(
+        "\n".join(lines),
+        reply_markup=point_devices_keyboard(
+            point_id=point_id,
+            has_router=bool(point["router_id"]),
+            has_cameras=bool(cameras),
+        ),
+        parse_mode="HTML",
+    )
+
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("point_cameras:add:"))
+async def point_add_camera_callback(callback: CallbackQuery):
+    if callback.from_user.id not in get_settings().admin_ids:
+        await callback.answer("⛔ Немає доступу.", show_alert=True)
+        return
+    point_id = int(callback.data.rsplit(":", 1)[1])
+    try:
+        devices = await load_imou_devices()
+        linked = {camera["imou_device_id"] for camera in await list_cameras(point_id)}
+        devices = [d for d in devices if d.get("deviceId") not in linked]
+        await callback.message.edit_text(
+            "Оберіть камеру з Imou Cloud для прив’язки до об’єкта:",
+            reply_markup=assign_imou_keyboard(point_id, devices),
+        )
+        await callback.answer()
+    except Exception as exc:
+        logger.exception("Could not load Imou cameras for assignment")
+        await callback.answer(f"Не вдалося завантажити камери: {type(exc).__name__}", show_alert=True)
+
+
+@router.callback_query(F.data.startswith("assign_camera:"))
+async def assign_camera_callback(callback: CallbackQuery):
+    if callback.from_user.id not in get_settings().admin_ids:
+        await callback.answer("⛔ Немає доступу.", show_alert=True)
+        return
+    try:
+        _, point_id_raw, device_id = callback.data.split(":", 2)
+        point_id = int(point_id_raw)
+        device = next(
+            (item for item in await load_imou_devices() if item.get("deviceId") == device_id),
+            None,
+        )
+        if not device:
+            await callback.answer("Камеру не знайдено в Imou Cloud.", show_alert=True)
+            return
+        await add_camera(
+            point_id=point_id,
+            name=device.get("deviceName") or device_id,
+            model=device.get("deviceModel"),
+            imou_device_id=device_id,
+        )
+        await point_detail_callback(callback.model_copy(update={"data": f"point:{point_id}"}))
+    except Exception as exc:
+        logger.exception("Could not assign Imou camera")
+        await callback.answer(f"Не вдалося прив’язати камеру: {type(exc).__name__}", show_alert=True)
+
+@router.callback_query(F.data.startswith("router:"))
+async def router_detail_callback(callback: CallbackQuery):
+    if callback.from_user.id not in get_settings().admin_ids:
+        await callback.answer("⛔ Немає доступу.", show_alert=True)
+        return
+
+    try:
+        point_id = int(callback.data.split(":", 1)[1])
+    except (ValueError, AttributeError):
+        await callback.answer("Некоректний ID об'єкта.", show_alert=True)
+        return
+
+    points = await list_points()
+
+    point = next(
+        (p for p in points if p["point_id"] == point_id),
+        None,
+    )
+
+    if not point:
+        await callback.answer("Об'єкт не знайдено.", show_alert=True)
+        return
+
+    if not point["router_id"]:
+        await callback.answer(
+            "Для цього об'єкта роутер не зареєстрований.",
+            show_alert=True,
+        )
+        return
+
+    text = (
+        "📶 <b>Інформація про роутер</b>\n\n"
+        f"📍 Об'єкт: <b>{escape(point['point_name'])}</b>\n"
+        f"🆔 ID об'єкта: <code>{point_id}</code>\n\n"
+        f"Назва: {escape(point['router_name'])}\n"
+        f"Модель: {escape(point['router_model'] or 'Не вказано')}\n"
+        f"IP: <code>{escape(point['management_ip'] or 'Не вказано')}</code>\n\n"
+        "📊 Статус: ⚪ UNKNOWN\n"
+        "ℹ️ Перевірка зв'язку ще не налаштована."
+    )
+
+    await callback.message.edit_text(
+        text,
+        reply_markup=router_detail_keyboard(point_id),
+        parse_mode="HTML",
+    )
+
+    await callback.answer()
+
+@router.callback_query(F.data.startswith("cameras:"))
+async def cameras_callback(callback: CallbackQuery):
+    if callback.from_user.id not in get_settings().admin_ids:
+        await callback.answer("⛔ Немає доступу.", show_alert=True)
+        return
+
+    point_id = int(callback.data.split(":")[1])
+
+    cameras = await list_cameras(point_id)
+
+    if not cameras:
+        await callback.answer("Камер немає.")
+        return
+
+    await callback.message.edit_text(
+        "📷 <b>Камери об'єкта</b>\n\n"
+        "Оберіть камеру:",
+        reply_markup=cameras_keyboard(point_id, cameras),
+        parse_mode="HTML",
+    )
+
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("camera:"))
+async def camera_detail_callback(callback: CallbackQuery):
+    if callback.from_user.id not in get_settings().admin_ids:
+        await callback.answer("⛔ Немає доступу.", show_alert=True)
+        return
+
+    try:
+        _, point_id_raw, camera_id_raw = callback.data.split(":")
+        point_id = int(point_id_raw)
+        camera_id = int(camera_id_raw)
+    except (ValueError, AttributeError):
+        await callback.answer("Некоректні дані.", show_alert=True)
+        return
+
+    cameras = await list_cameras(point_id)
+
+    camera = next(
+        (item for item in cameras if item["id"] == camera_id),
+        None,
+    )
+
+    if not camera:
+        await callback.answer("Камеру не знайдено.", show_alert=True)
+        return
+
+    device_status = await get_device_status(
+        point_id,
+        "camera",
+        camera["id"],
+    )
+
+    status = device_status["status"] if device_status else "unknown"
+
+    icon = {
+        "online": "🟢",
+        "offline": "🔴",
+        "unknown": "⚪",
+    }.get(status, "⚪")
+
+    checked_at = (
+        device_status["checked_at"]
+        if device_status
+        else "Перевірок ще не було"
+    )
+
+    await callback.message.edit_text(
+        "📷 <b>Інформація про камеру</b>\n\n"
+        f"Назва: <b>{escape(camera['name'])}</b>\n"
+        f"Модель: {escape(camera['model'] or 'Не вказана')}\n"
+        f"Imou ID: <code>{escape(camera['imou_device_id'] or 'Не вказано')}</code>\n\n"
+        f"Стан: {icon} <b>{status.upper()}</b>\n"
+        f"Остання перевірка: {escape(checked_at)}",
+        reply_markup=camera_detail_keyboard(point_id),
+        parse_mode="HTML",
+    )
+
+    await callback.answer()
+
+@router.message(Command("addpoint"))
+@router.message(F.text == "➕ Додати об'єкт")
+async def addpoint_start(
+    message: Message,
+    state: FSMContext,
+):
+    if await deny_access(message):
+        return
+
+    await state.clear()
+    await state.set_state(AddPointStates.name)
+
+    await message.answer(
+        "📍 <b>Створення нової точки</b>\n\n"
+        "Введи назву об'єкта:",
+        parse_mode="HTML",
+    )
+
+
+@router.message(AddPointStates.name)
+async def addpoint_name(
+    message: Message,
+    state: FSMContext,
+):
+    name = (message.text or "").strip()
+
+    if not name or len(name) > 100:
+        await message.answer(
+            "Введи назву від 1 до 100 символів."
+        )
+        return
+
+    await state.update_data(name=name)
+    await state.set_state(AddPointStates.location)
+
+    await message.answer(
+        "🌍 Вкажи населений пункт:"
+    )
+
+
+@router.message(AddPointStates.location)
+async def addpoint_location(
+    message: Message,
+    state: FSMContext,
+):
+    location = (message.text or "").strip()
+
+    if not location or len(location) > 100:
+        await message.answer(
+            "Введи населений пункт від 1 до 100 символів."
+        )
+        return
+
+    await state.update_data(location=location)
+    await state.set_state(AddPointStates.notes)
+
+    await message.answer(
+        "🏢 Вкажи опис приміщення або об'єкта.\n"
+        "Якщо опис не потрібен, введи дефіс (-)."
+    )
+
+
+@router.message(AddPointStates.notes)
+async def addpoint_notes(
+    message: Message,
+    state: FSMContext,
+):
+    notes = (message.text or "").strip()
+
+    if len(notes) > 500:
+        await message.answer(
+            "Опис не повинен перевищувати 500 символів."
+        )
+        return
+
+    data = await state.get_data()
+
+    if notes == "-":
+        notes = ""
+
+    try:
+        point_id = await create_point(
+            name=data["name"],
+            location=data["location"],
+            notes=notes,
+        )
+
+        await state.clear()
+        await message.answer(
+            "✅ <b>Об'єкт створено!</b>\n\n"
+            f"📍 Назва: {escape(data['name'])}\n"
+            f"🆔 ID: <code>{point_id}</code>\n\n"
+            "ERGO та інтернет перевірятимуться автоматично. "
+            "Камери Imou можна прив’язати з картки об’єкта.",
+            parse_mode="HTML",
+            reply_markup=main_menu_keyboard(),
+        )
+
+    except Exception:
+        await state.clear()
+        logger.exception("Failed to create monitoring point")
+
+        await message.answer(
+            "❌ Не вдалося створити об'єкт. "
+            "Перевір журнал програми."
+        )
+
+@router.message(Command("cancel"))
+@router.message(F.text == "❌ Скасувати")
+async def cancel_handler(
+    message: Message,
+    state: FSMContext,
+):
+    if await deny_access(message):
+        return
+
+    await state.clear()
+    await message.answer("❌ Створення точки скасовано.")

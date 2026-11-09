@@ -11,12 +11,16 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 class Settings(BaseSettings):
     app_name: str = "ERGO Monitor"
 
+    imou_app_id: str = ""
+    imou_app_secret: str = ""
+    imou_api_base_url: str = "https://openapi-fk.easy4ip.com"
+    imou_credentials_path: Path = BASE_DIR / "data" / "imou_credentials.json"
     telegram_bot_token: str = ""
     telegram_admin_ids: str = ""
 
     database_path: Path = BASE_DIR / "data" / "monitor.db"
 
-    check_interval_seconds: int = 120
+    check_interval_seconds: int = 600
     request_timeout_seconds: int = 15
 
     model_config = SettingsConfigDict(

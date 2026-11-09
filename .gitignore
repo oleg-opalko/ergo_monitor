@@ -2,6 +2,9 @@
 __pycache__/
 *.py[codz]
 *$py.class
+.DS_Store
+data/imou_credentials.json
+data/imou_credentials.json.tmp
 
 # C extensions
 *.so
