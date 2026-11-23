@@ -1,6 +1,7 @@
 
 from typing import Any
 import secrets
+import hashlib
 
 from app.config import get_settings
 from app.database import get_connection
@@ -91,6 +92,65 @@ async def get_or_create_agent_token(point_id: int) -> str:
         )
         await db.commit()
         return token
+
+
+async def create_agent_pairing_code(point_id: int) -> str:
+    code = secrets.token_urlsafe(9)
+    code_hash = hashlib.sha256(code.encode()).hexdigest()
+    async with get_connection() as db:
+        cursor = await db.execute(
+            "SELECT COUNT(*) FROM agent_networks WHERE point_id = ?", (point_id,)
+        )
+        if (await cursor.fetchone())[0] == 0:
+            raise ValueError("Спочатку додайте до об’єкта хоча б одну Ergo Wi-Fi мережу")
+        await db.execute("DELETE FROM agent_pairing_codes WHERE point_id = ?", (point_id,))
+        await db.execute(
+            """INSERT INTO agent_pairing_codes (code_hash, point_id, expires_at)
+               VALUES (?, ?, datetime('now', '+30 minutes'))""",
+            (code_hash, point_id),
+        )
+        await db.commit()
+    return code
+
+
+async def enroll_agent_device(code: str, device_id: str) -> dict[str, Any] | None:
+    code_hash = hashlib.sha256(code.encode()).hexdigest()
+    async with get_connection() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        cursor = await db.execute(
+            """SELECT point_id, used_by FROM agent_pairing_codes
+               WHERE code_hash = ? AND expires_at > CURRENT_TIMESTAMP""",
+            (code_hash,),
+        )
+        pairing = await cursor.fetchone()
+        if not pairing or (pairing["used_by"] and pairing["used_by"] != device_id):
+            return None
+
+        point_id = pairing["point_id"]
+        cursor = await db.execute(
+            "SELECT token FROM site_agents WHERE point_id = ?", (point_id,)
+        )
+        agent = await cursor.fetchone()
+        token = agent["token"] if pairing["used_by"] and agent else secrets.token_urlsafe(32)
+        if not pairing["used_by"] or not agent:
+            await db.execute(
+                """INSERT INTO site_agents (point_id, token) VALUES (?, ?)
+                   ON CONFLICT(point_id) DO UPDATE SET token = excluded.token""",
+                (point_id, token),
+            )
+        if not pairing["used_by"]:
+            await db.execute(
+                "UPDATE agent_pairing_codes SET used_by = ? WHERE code_hash = ?",
+                (device_id, code_hash),
+            )
+        cursor = await db.execute(
+            """SELECT id, label, model, ssid, password FROM agent_networks
+               WHERE point_id = ? ORDER BY created_at, rowid LIMIT 5""",
+            (point_id,),
+        )
+        networks = [dict(row) for row in await cursor.fetchall()]
+        await db.commit()
+        return {"token": token, "networks": networks}
 
 
 async def add_agent_network(

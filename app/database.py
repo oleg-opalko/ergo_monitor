@@ -51,6 +51,15 @@ CREATE TABLE IF NOT EXISTS site_agents (
     FOREIGN KEY (point_id) REFERENCES points(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS agent_pairing_codes (
+    code_hash TEXT PRIMARY KEY,
+    point_id INTEGER NOT NULL,
+    expires_at TEXT NOT NULL,
+    used_by TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (point_id) REFERENCES points(id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS agent_networks (
     id TEXT PRIMARY KEY,
     point_id INTEGER NOT NULL,

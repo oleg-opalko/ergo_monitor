@@ -79,7 +79,7 @@ def point_devices_keyboard(
     ])
     keyboard.append([
         InlineKeyboardButton(
-            text="🔌 Налаштувати ESP32 агент",
+            text="🔌 Підключити ESP32",
             callback_data=f"agent_setup:{point_id}",
         )
     ])

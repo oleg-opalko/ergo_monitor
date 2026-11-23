@@ -14,6 +14,7 @@ from app.registry import (
     add_camera,
     set_router_model,
     get_or_create_agent_token,
+    create_agent_pairing_code,
     get_agent_router_statuses,
     get_agent_last_seen,
     add_agent_network,
@@ -594,22 +595,26 @@ async def agent_setup_callback(callback: CallbackQuery):
         if not point:
             await callback.answer("Об’єкт не знайдено.", show_alert=True)
             return
-        token = await get_or_create_agent_token(point_id)
+        code = await create_agent_pairing_code(point_id)
         await callback.message.answer(
-            f"Налаштування ESP32 для об’єкта «{escape(point['point_name'])}»\n\n"
-            "Це потрібно виконати один раз після прошивання агента. У "
-            "<code>config.py</code> внесіть адресу, токен і початкову Wi-Fi мережу. "
-            "Це потрібно лише для першого підключення. Додайте її як перший Ergo "
-            "через бота: після синхронізації плата братиме список і порядок Ergo з "
-            "бота. Наступні Ergo додавайте там же без перепрошивання.\n\n"
-            f"<code>MONITOR_URL = {escape(settings.agent_public_url.rstrip('/'))}\n"
-            f"SITE_TOKEN = {escape(token)}</code>\n\n"
-            "Пароль, який вводите в боті, зберігається в базі монітора. Не додавайте "
-            "config.py або ca.pem до Git.",
+            f"Підключення ESP32 до об’єкта «{escape(point['point_name'])}»\n\n"
+            "Код дійсний 30 хвилин і використовується один раз. Натисніть і "
+            "відпустіть BOOT на платі, під’єднайтесь до Wi-Fi, що починається з "
+            "<code>ERGO-SETUP-</code>, відкрийте "
+            "<code>http://192.168.4.1</code>, введіть цей код та SSID і пароль "
+            "однієї з Ergo-мереж, уже доданих до цього об’єкта. Плата отримає "
+            "постійний токен і решту налаштувань автоматично.\n\n"
+            f"Код: <code>{escape(code)}</code>\n"
+            f"Адреса моніторингу: <code>{escape(settings.agent_public_url.rstrip('/'))}</code>",
             parse_mode="HTML",
         )
         await callback.answer()
-    except (ValueError, TypeError):
+    except ValueError as exc:
+        message = str(exc)
+        if not message.startswith("Спочатку додайте"):
+            message = "Некоректний ID об’єкта."
+        await callback.answer(message, show_alert=True)
+    except TypeError:
         await callback.answer("Некоректний ID об’єкта.", show_alert=True)
 
 
