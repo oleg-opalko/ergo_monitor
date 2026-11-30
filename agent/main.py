@@ -1,10 +1,11 @@
 """MicroPython agent for Ergo routers, with first-boot phone provisioning."""
 
 import json
+import gc
 import machine
 import network
 import ntptime
-# from machine import Pin
+import os
 import socket
 import ssl
 import time
@@ -15,6 +16,7 @@ import config
 NETWORK_CACHE = "/networks.json"
 DEVICE_FILE = "/device.json"
 DEVICE_ID = machine.unique_id().hex()
+RETRY_SECONDS = 60
 authority, separator, base_path = config.MONITOR_URL[8:].partition("/")
 BASE_PATH = "/" + base_path.rstrip("/") if separator else ""
 PORT = 443
@@ -47,44 +49,57 @@ def https_request(method, path, body=None, authenticated=False):
     if not _clock_set:
         try:
             ntptime.settime()
+            _clock_set = True
         except Exception as exc:
             print("NTP sync failed:", type(exc).__name__)
-        _clock_set = True
 
-    address = socket.getaddrinfo(HOST, PORT, 0, socket.SOCK_STREAM)[0][-1]
+    print("Resolving monitor IPv4")
+    address = socket.getaddrinfo(HOST, PORT, socket.AF_INET, socket.SOCK_STREAM)[0][-1]
+    print("Monitor address:", address)
     raw = socket.socket()
     raw.settimeout(20)
-    raw.connect(address)
-    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    tls.verify_mode = ssl.CERT_REQUIRED
-    tls.load_verify_locations(cafile=config.CA_FILE)
-    conn = tls.wrap_socket(raw, server_hostname=HOST)
+    conn = None
+    try:
+        print("Connecting to monitor")
+        raw.connect(address)
+        gc.collect()
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        tls.verify_mode = ssl.CERT_REQUIRED
+        tls.load_verify_locations(cafile=config.CA_FILE)
+        print("Starting TLS handshake")
+        conn = tls.wrap_socket(raw, server_hostname=HOST)
+        print("TLS handshake complete")
 
-    data = b"" if body is None else body
-    request_path = BASE_PATH + path
-    host_header = HOST if PORT == 443 else "%s:%s" % (HOST, PORT)
-    request = "%s %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n" % (
-        method, request_path, host_header
-    )
-    token = DEVICE.get("token") if DEVICE else None
-    if authenticated and token:
-        request += "Authorization: Bearer %s\r\n" % token
-    if body is not None:
-        request += "Content-Type: application/json\r\nContent-Length: %d\r\n" % len(data)
-    conn.write(request.encode())
-    if body is not None:
-        conn.write(data)
+        data = b"" if body is None else body
+        request_path = BASE_PATH + path
+        host_header = HOST if PORT == 443 else "%s:%s" % (HOST, PORT)
+        request = "%s %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n" % (
+            method, request_path, host_header
+        )
+        token = DEVICE.get("token") if DEVICE else None
+        if authenticated and token:
+            request += "Authorization: Bearer %s\r\n" % token
+        if body is not None:
+            request += "Content-Type: application/json\r\nContent-Length: %d\r\n" % len(data)
+        request += "\r\n"
+        conn.write(request.encode())
+        if body is not None:
+            conn.write(data)
 
-    response = b""
-    while True:
-        chunk = conn.read(512)
-        if not chunk:
-            break
-        response += chunk
-    conn.close()
-    head, response_body = response.split(b"\r\n\r\n", 1)
-    status = int(head.split(b" ", 2)[1])
-    return status, response_body
+        response = b""
+        while True:
+            chunk = conn.read(512)
+            if not chunk:
+                break
+            response += chunk
+        head, response_body = response.split(b"\r\n\r\n", 1)
+        status = int(head.split(b" ", 2)[1])
+        return status, response_body
+    finally:
+        try:
+            (conn or raw).close()
+        except OSError:
+            pass
 
 
 def connect_wifi(wlan, ssid, password):
@@ -206,6 +221,7 @@ def provision(wlan):
                 print("Wi-Fi connection failed; retry setup")
                 http_response(client, "400 Bad Request", setup_page("Не вдалося підключитися до Wi-Fi. Перевірте SSID і пароль."))
                 continue
+            print("Initial Ergo Wi-Fi connected:", wlan.ifconfig())
             payload = json.dumps({"code": code, "device_id": DEVICE_ID}).encode()
             status, response = https_request("POST", "/api/agent/enroll", payload)
             if status != 200:
@@ -224,7 +240,7 @@ def provision(wlan):
             print("ESP32 paired and configured")
             return True
         except Exception as exc:
-            print("Setup request failed:", type(exc).__name__)
+            print("Setup request failed:", type(exc).__name__, repr(exc))
             if client:
                 try:
                     http_response(client, "503 Service Unavailable", setup_page(
@@ -254,83 +270,98 @@ def save_networks(networks):
         json.dump(networks, cache)
 
 
-def fetch_networks(wlan):
-    cached = cached_networks()
-    for item in cached:
-        if not connect_wifi(wlan, item["ssid"], item["password"]):
-            continue
-        try:
-            status, body = https_request("GET", "/api/agent/config", authenticated=True)
-            if status == 200:
-                networks = json.loads(body).get("networks")
-                if isinstance(networks, list) and len(networks) <= 5:
-                    save_networks(networks)
-                    print("Loaded", len(networks), "Ergo networks from monitor")
-                    return networks
-        except Exception as exc:
-            print("Could not update Ergo list:", type(exc).__name__)
-    print("Using cached Ergo list")
-    return cached
-
-
 def check_network(wlan, item):
-    result = {
-        "id": item["id"], "label": item["label"], "model": item.get("model", ""),
-        "wifi_status": "offline", "internet_status": "unknown", "latency_ms": None,
-    }
+    result = {"id": item["id"], "status": "offline", "latency_ms": None}
     if not connect_wifi(wlan, item["ssid"], item["password"]):
         print(item["label"], "Wi-Fi unavailable")
         return result
-    result["wifi_status"] = "online"
+
     started = time.ticks_ms()
     try:
         status, body = https_request("GET", "/api/agent/health")
         if status == 200 and json.loads(body).get("ok") is True:
-            result["internet_status"] = "online"
+            result["status"] = "online"
             result["latency_ms"] = time.ticks_diff(time.ticks_ms(), started)
+            print(item["label"], "online")
         else:
-            result["internet_status"] = "offline"
+            print(item["label"], "monitor HTTP status:", status)
     except Exception as exc:
-        result["internet_status"] = "offline"
-        print(item["label"], "HTTPS probe failed:", type(exc).__name__)
+        print(item["label"], "monitor check failed:", repr(exc))
     return result
 
 
 def send_report(wlan, networks, results):
-    payload = json.dumps({"routers": results}).encode()
-    for item, state in zip(networks, results):
-        if state["internet_status"] != "online" or not connect_wifi(
+    payload = json.dumps({"heartbeat": True, "routers": results}).encode()
+    for item, result in zip(networks, results):
+        if result["status"] != "online" or not connect_wifi(
                 wlan, item["ssid"], item["password"]):
             continue
         try:
-            status, _ = https_request(
+            status, body = https_request(
                 "POST", "/api/agent/report", payload, authenticated=True
             )
-            if status == 200:
-                print("Report sent through", item["label"])
-                return True
+            if status == 401:
+                return "unauthorized"
+            if status != 200:
+                print("Heartbeat HTTP status:", status)
+                continue
+            updated = json.loads(body).get("networks")
+            if isinstance(updated, list) and len(updated) <= 5:
+                save_networks(updated)
+            print("Network statuses reported")
+            return True
         except Exception as exc:
-            print("Report failed through", item["label"], type(exc).__name__)
+            print("Heartbeat failed:", repr(exc))
     return False
 
 
 def run_cycle():
     wlan = network.WLAN(network.STA_IF)
-    networks = fetch_networks(wlan)
+    networks = cached_networks()
     if not networks:
         print("No Ergo networks configured; add them in the bot")
         return
     if len(networks) > 5 or len(set(item["id"] for item in networks)) != len(networks):
         raise ValueError("Monitor returned an invalid Ergo network list")
     results = [check_network(wlan, item) for item in networks]
-    if not send_report(wlan, networks, results):
-        print("No checked Ergo network could reach the monitor; report not sent")
+    result = send_report(wlan, networks, results)
+    if result == "unauthorized":
+        return result
+    if not result:
+        print("No checked network could report to the monitor")
+    return result
+
+
+def rebind_requested():
+    button = machine.Pin(9, machine.Pin.IN, machine.Pin.PULL_UP)
+    if button.value():
+        return False
+    started = time.ticks_ms()
+    while not button.value():
+        if time.ticks_diff(time.ticks_ms(), started) >= 5000:
+            while not button.value():
+                time.sleep(0.1)
+            print("Re-pair requested")
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def provision_again(wlan):
+    global DEVICE
+    try:
+        os.remove(DEVICE_FILE)
+    except OSError:
+        pass
+    DEVICE = None
+    provision(wlan)
+    DEVICE = load_device()
 
 
 DEVICE = load_device()
 while DEVICE is None:
     print("Hold BOOT to open the temporary setup Wi-Fi")
-    button = Pin(9, Pin.IN, Pin.PULL_UP)
+    button = machine.Pin(9, machine.Pin.IN, machine.Pin.PULL_UP)
     while button.value():
         time.sleep(0.25)
     while not button.value():
@@ -340,7 +371,20 @@ while DEVICE is None:
 
 while True:
     try:
-        run_cycle()
+        if rebind_requested():
+            provision_again(network.WLAN(network.STA_IF))
+            continue
+        result = run_cycle()
+        if result == "unauthorized":
+            print("Server rejected the saved token; opening setup")
+            provision_again(network.WLAN(network.STA_IF))
+            continue
     except Exception as exc:
         print("Agent cycle failed:", type(exc).__name__)
-    time.sleep(config.INTERVAL_SECONDS)
+        result = False
+    delay = config.INTERVAL_SECONDS if result is True else RETRY_SECONDS
+    for _ in range(delay):
+        if rebind_requested():
+            provision_again(network.WLAN(network.STA_IF))
+            break
+        time.sleep(1)

@@ -5,6 +5,7 @@ __pycache__/
 .DS_Store
 data/imou_credentials.json
 data/imou_credentials.json.tmp
+data/backups/
 agent/config.py
 agent/ca.pem
 

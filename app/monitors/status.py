@@ -1,7 +1,30 @@
 
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from app.config import get_settings
 from app.database import get_connection
+
+
+def mark_stale_device(event: dict[str, Any]) -> dict[str, Any]:
+    if event["device_type"] == "camera":
+        interval = get_settings().check_interval_seconds
+    elif (
+        event["device_type"] == "router"
+        and event["source"] == "esp32_agent"
+        and event["device_ref"] != "esp32:agent"
+    ):
+        interval = get_settings().agent_interval_seconds
+    else:
+        return event
+    checked_at = datetime.strptime(event["checked_at"], "%Y-%m-%d %H:%M:%S").replace(
+        tzinfo=timezone.utc
+    )
+    stale_after = interval * 3
+    if datetime.now(timezone.utc) - checked_at > timedelta(seconds=stale_after):
+        event["stale"] = True
+        event["status"] = "unknown"
+    return event
 
 
 async def get_latest_status(
@@ -31,16 +54,12 @@ async def get_latest_status(
         )
 
         rows = await cursor.fetchall()
-        return [dict(row) for row in rows]
+        return [mark_stale_device(dict(row)) for row in rows]
 
 
 async def get_status_history(
     point_id: int,
-    limit: int = 50,
 ) -> list[dict[str, Any]]:
-    if limit < 1:
-        raise ValueError("Ліміт має бути більшим за нуль")
-
     async with get_connection() as db:
         cursor = await db.execute(
             """
@@ -53,10 +72,14 @@ async def get_status_history(
                 checked_at
             FROM status_events
             WHERE point_id = ?
+              AND checked_at >= datetime('now', '-72 hours')
+              AND (
+                  device_type = 'camera'
+                  OR (device_type = 'router' AND source = 'esp32_agent')
+              )
             ORDER BY id DESC
-            LIMIT ?
             """,
-            (point_id, limit),
+            (point_id,),
         )
 
         rows = await cursor.fetchall()
@@ -108,4 +131,4 @@ async def get_device_status(
         )
 
         row = await cursor.fetchone()
-        return dict(row) if row else None
+        return mark_stale_device(dict(row)) if row else None

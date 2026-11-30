@@ -1,4 +1,3 @@
-import math
 import re
 
 from aiohttp import web
@@ -7,12 +6,10 @@ from app.config import get_settings
 from app.registry import (
     enroll_agent_device,
     get_agent_network_config,
-    record_agent_report,
+    record_agent_heartbeat,
+    record_agent_network_statuses,
 )
-
-
-ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
-STATUSES = {"online", "offline", "unknown"}
+from app.monitors.notifications import notify_admins
 
 
 async def health(_: web.Request) -> web.Response:
@@ -50,43 +47,54 @@ async def report(request: web.Request) -> web.Response:
         return web.json_response({"error": "unauthorized"}, status=401)
     try:
         payload = await request.json()
-        routers = payload.get("routers") if isinstance(payload, dict) else None
-        if not isinstance(routers, list) or not 1 <= len(routers) <= 5:
-            raise ValueError("routers must contain 1 to 5 checks")
-        seen_ids = set()
-        for router in routers:
-            if not isinstance(router, dict):
-                raise ValueError("invalid router check")
-            router_id = router.get("id")
-            if not isinstance(router_id, str) or not ID_PATTERN.fullmatch(router_id):
-                raise ValueError("invalid router id")
-            if router_id in seen_ids:
-                raise ValueError("duplicate router id")
-            seen_ids.add(router_id)
-            if not isinstance(router.get("label"), str) or not router["label"].strip():
-                raise ValueError("invalid router label")
-            if router.get("wifi_status") not in {"online", "offline"}:
-                raise ValueError("invalid wifi status")
-            if router.get("internet_status") not in STATUSES:
-                raise ValueError("invalid internet status")
-            latency = router.get("latency_ms")
-            if latency is not None and (
-                isinstance(latency, bool)
-                or not isinstance(latency, (int, float))
-                or not math.isfinite(latency)
-                or latency < 0
+        if not isinstance(payload, dict):
+            raise ValueError("invalid payload")
+        routers = payload.get("routers", [])
+        if payload.get("heartbeat") is not True and "routers" not in payload:
+            raise ValueError("missing heartbeat")
+        if not isinstance(routers, list) or len(routers) > 5:
+            raise ValueError("routers must contain at most 5 checks")
+        for item in routers:
+            if (
+                not isinstance(item, dict)
+                or not isinstance(item.get("id"), str)
+                or item.get("status") not in {"online", "offline"}
+                or (
+                    item.get("latency_ms") is not None
+                    and (
+                        not isinstance(item["latency_ms"], int)
+                        or item["latency_ms"] < 0
+                    )
+                )
             ):
-                raise ValueError("invalid latency")
+                raise ValueError("invalid network status")
     except (ValueError, TypeError):
         return web.json_response({"error": "invalid payload"}, status=400)
 
-    if not await record_agent_report(token, routers):
+    agent = await record_agent_heartbeat(token)
+    if agent is None:
         return web.json_response({"error": "unauthorized"}, status=401)
-    return web.json_response({"ok": True})
+    if agent["recovered"]:
+        await notify_admins(
+            request.app.get("bot"),
+            f"🟢 Агент ESP32 на об’єкті «{agent['point_name']}» знову на зв’язку.",
+        )
+    transitions = await record_agent_network_statuses(token, routers)
+    for transition in transitions:
+        await notify_admins(
+            request.app.get("bot"),
+            f"{'🟢' if transition['status'] == 'online' else '🔴'} Мережа "
+            f"«{transition['network_label']}» на об’єкті "
+            f"«{transition['point_name']}»: "
+            f"{transition['previous_status'].upper()} → {transition['status'].upper()}.",
+        )
+    networks = await get_agent_network_config(token)
+    return web.json_response({"ok": True, "networks": networks})
 
 
-def create_agent_app() -> web.Application:
+def create_agent_app(bot=None) -> web.Application:
     app = web.Application(client_max_size=4096)
+    app["bot"] = bot
     app.router.add_get("/api/agent/health", health)
     app.router.add_get("/api/agent/config", agent_config)
     app.router.add_post("/api/agent/enroll", enroll)
@@ -94,9 +102,9 @@ def create_agent_app() -> web.Application:
     return app
 
 
-async def start_agent_server() -> web.AppRunner:
+async def start_agent_server(bot=None) -> web.AppRunner:
     settings = get_settings()
-    runner = web.AppRunner(create_agent_app(), access_log=None)
+    runner = web.AppRunner(create_agent_app(bot), access_log=None)
     await runner.setup()
     site = web.TCPSite(runner, settings.agent_listen_host, settings.agent_listen_port)
     await site.start()

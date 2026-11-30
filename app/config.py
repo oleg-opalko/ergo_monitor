@@ -23,6 +23,8 @@ class Settings(BaseSettings):
     telegram_admin_ids: str = ""
 
     database_path: Path = BASE_DIR / "data" / "monitor.db"
+    database_backup_dir: Path = BASE_DIR / "data" / "backups"
+    database_backup_retention_days: int = 7
 
     check_interval_seconds: int = 600
     request_timeout_seconds: int = 15

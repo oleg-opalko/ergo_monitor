@@ -88,6 +88,23 @@ CREATE TABLE IF NOT EXISTS status_events (
     CHECK (status IN ('online', 'offline', 'unknown'))
 );
 
+CREATE TABLE IF NOT EXISTS system_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    service_name TEXT NOT NULL,
+    status TEXT NOT NULL,
+    details TEXT,
+    checked_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CHECK (status IN ('online', 'offline'))
+);
+
+CREATE TABLE IF NOT EXISTS system_status (
+    service_name TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    details TEXT,
+    checked_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CHECK (status IN ('online', 'offline'))
+);
+
 CREATE INDEX IF NOT EXISTS idx_cameras_point_id
     ON cameras(point_id);
 
@@ -96,6 +113,9 @@ CREATE INDEX IF NOT EXISTS idx_status_events_point_id
 
 CREATE INDEX IF NOT EXISTS idx_status_events_checked_at
     ON status_events(checked_at);
+
+CREATE INDEX IF NOT EXISTS idx_system_events_checked_at
+    ON system_events(checked_at);
 """
 
 

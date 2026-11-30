@@ -16,6 +16,7 @@ from app.monitors.scheduler import (
 
 from aiogram.fsm.storage.memory import MemoryStorage
 
+from app.database_backup import create_database_backup
 
 logging.basicConfig(
     level=logging.INFO,
@@ -39,6 +40,11 @@ async def main() -> None:
 
     await init_db()
     logger.info("Database initialized")
+    try:
+        backup_path = await asyncio.to_thread(create_database_backup)
+        logger.info("Database backup created: %s", backup_path)
+    except Exception:
+        logger.exception("Could not create database backup")
 
     client = ImouApiClient()
 
@@ -46,8 +52,8 @@ async def main() -> None:
     dispatcher = Dispatcher(storage=MemoryStorage())
     dispatcher.include_router(router)
 
-    scheduler = create_scheduler(client)
-    agent_server = await start_agent_server()
+    scheduler = create_scheduler(client, bot)
+    agent_server = await start_agent_server(bot)
 
     try:
         scheduler.start()
@@ -57,7 +63,7 @@ async def main() -> None:
             settings.check_interval_seconds,
         )
 
-        await run_monitoring_cycle(client)
+        await run_monitoring_cycle(client, bot=bot)
 
         logger.info("Telegram bot is starting")
 

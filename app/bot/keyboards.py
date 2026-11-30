@@ -57,45 +57,10 @@ def point_devices_keyboard(
     point_id: int,
     has_cameras: bool,
 ) -> InlineKeyboardMarkup:
-    keyboard = []
-
-    keyboard.append([
-        InlineKeyboardButton(
-            text="📶 Модель Ergo",
-            callback_data=f"router_model:{point_id}",
-        )
-    ])
-    keyboard.append([
-        InlineKeyboardButton(
-            text="➕ Додати Ergo для перевірки",
-            callback_data=f"agent_network_add:{point_id}",
-        )
-    ])
-    keyboard.append([
-        InlineKeyboardButton(
-            text="📶 Налаштовані Ergo",
-            callback_data=f"agent_networks:{point_id}",
-        )
-    ])
-    keyboard.append([
-        InlineKeyboardButton(
-            text="🔌 Підключити ESP32",
-            callback_data=f"agent_setup:{point_id}",
-        )
-    ])
-    keyboard.append([
-        InlineKeyboardButton(
-            text="➕ Додати камеру з Imou",
-            callback_data=f"point_cameras:add:{point_id}",
-        )
-    ])
-    keyboard.append([
-        InlineKeyboardButton(
-            text="🗑 Видалити об’єкт",
-            callback_data=f"point_delete:{point_id}",
-        )
-    ])
-
+    keyboard = [[InlineKeyboardButton(
+        text="📜 Історія об'єкта",
+        callback_data=f"point_history:{point_id}",
+    )]]
     if has_cameras:
         keyboard.append([
             InlineKeyboardButton(
@@ -106,15 +71,44 @@ def point_devices_keyboard(
 
     keyboard.append([
         InlineKeyboardButton(
-            text="📜 Історія об'єкта",
-            callback_data=f"point_history:{point_id}",
+            text="➕ Додати камеру з Imou",
+            callback_data=f"point_cameras:add:{point_id}",
         )
     ])
-
+    keyboard.append([
+        InlineKeyboardButton(
+            text="📶 Модель Ergo",
+            callback_data=f"router_model:{point_id}",
+        )
+    ])
+    keyboard.append([
+        InlineKeyboardButton(
+            text="🔌 Підключити / переприв’язати ESP32",
+            callback_data=f"agent_setup:{point_id}",
+        )
+    ])
+    keyboard.append([
+        InlineKeyboardButton(
+            text="📶 Мережі ESP32",
+            callback_data=f"agent_networks:{point_id}",
+        )
+    ])
+    keyboard.append([
+        InlineKeyboardButton(
+            text="➕ Додати мережу для ESP32",
+            callback_data=f"agent_network_add:{point_id}",
+        )
+    ])
     keyboard.append([
         InlineKeyboardButton(
             text="⬅️ До списку об'єктів",
             callback_data="points:list",
+        )
+    ])
+    keyboard.append([
+        InlineKeyboardButton(
+            text="🗑 Видалити об’єкт",
+            callback_data=f"point_delete:{point_id}",
         )
     ])
 
@@ -132,7 +126,7 @@ def agent_networks_keyboard(
         for item in networks
     ]
     keyboard.append([InlineKeyboardButton(
-        text="➕ Додати Ergo",
+        text="➕ Додати мережу",
         callback_data=f"agent_network_add:{point_id}",
     )])
     keyboard.append([InlineKeyboardButton(
@@ -192,6 +186,10 @@ def camera_detail_keyboard(point_id: int) -> InlineKeyboardMarkup:
 
 def point_history_keyboard(point_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text="🔄 Перевірити камери зараз",
+            callback_data=f"point_history_check:{point_id}",
+        )],
         [InlineKeyboardButton(
             text="⬅️ До об’єкта", callback_data=f"point:{point_id}"
         )]

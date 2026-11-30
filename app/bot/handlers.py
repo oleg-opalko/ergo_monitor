@@ -1,7 +1,10 @@
 
 import logging
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
-from aiogram import Router
+from aiogram import Bot, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject
 from aiogram.types import Message, CallbackQuery
 
@@ -15,8 +18,7 @@ from app.registry import (
     set_router_model,
     get_or_create_agent_token,
     create_agent_pairing_code,
-    get_agent_router_statuses,
-    get_agent_last_seen,
+    get_agent_status,
     add_agent_network,
     list_agent_networks,
     delete_agent_network,
@@ -51,11 +53,194 @@ from app.bot.keyboards import (
     agent_networks_keyboard,
 )
 from app.monitors.status import get_device_status
+from app.monitors.system_status import get_service_history, get_service_status
 from html import escape
 
 
 router = Router()
 logger = logging.getLogger(__name__)
+KYIV_TZ = ZoneInfo("Europe/Kyiv")
+
+
+def format_agent_last_seen(value: str) -> str:
+    timestamp = datetime.strptime(value, "%Y-%m-%d %H:%M:%S")
+    return timestamp.replace(tzinfo=timezone.utc).astimezone(KYIV_TZ).strftime("%d.%m %H:%M")
+
+
+def format_age(value: str) -> str:
+    timestamp = datetime.strptime(value, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+    seconds = max(0, int((datetime.now(timezone.utc) - timestamp).total_seconds()))
+    if seconds < 60:
+        return "щойно"
+    if seconds < 3600:
+        return f"{seconds // 60} хв тому"
+    if seconds < 86400:
+        return f"{seconds // 3600} год тому"
+    return f"{seconds // 86400} дн тому"
+
+
+def device_status_label(event: dict | None) -> str:
+    if not event:
+        return "НЕМАЄ ДАНИХ"
+    if event.get("stale"):
+        return "НЕМАЄ СВІЖИХ ДАНИХ"
+    return event["status"].upper()
+
+
+async def build_imou_history_lines() -> list[str]:
+    current = await get_service_status("imou_api")
+    events = await get_service_history("imou_api")
+    lines = ["🛰️ <b>Imou API</b>"]
+    if not current:
+        return lines + ["⚪ Ще не перевірявся."]
+
+    checked_at = datetime.strptime(
+        current["checked_at"], "%Y-%m-%d %H:%M:%S"
+    ).replace(tzinfo=timezone.utc)
+    fresh = datetime.now(timezone.utc) - checked_at <= timedelta(
+        seconds=get_settings().check_interval_seconds * 3
+    )
+    status = current["status"] if fresh else "unknown"
+    label = (
+        status.upper()
+        if fresh
+        else "НЕМАЄ СВІЖИХ ДАНИХ"
+    )
+    icon = {"online": "🟢", "offline": "🔴", "unknown": "⚪"}[status]
+    lines.append(
+        f"{icon} Стан: <b>{label}</b> · перевірено "
+        f"{format_agent_last_seen(current['checked_at'])} · {format_age(current['checked_at'])}"
+    )
+    if fresh and current["details"]:
+        lines.append(f"  {escape(current['details'])}")
+
+    if events:
+        lines.append("Зміни за 72 години:")
+        for event in events:
+            event_icon = "🟢" if event["status"] == "online" else "🔴"
+            lines.append(
+                f"{event_icon} {event['status'].upper()} · "
+                f"{format_agent_last_seen(event['checked_at'])} · {format_age(event['checked_at'])}"
+            )
+            if event.get("details"):
+                lines.append(f"  {escape(event['details'])}")
+    return lines
+
+
+async def build_point_history_lines(point: dict) -> list[str]:
+    point_id = point["point_id"]
+    camera_list = await list_cameras(point_id)
+    cameras = {str(camera["id"]): camera["name"] for camera in camera_list}
+    networks = await list_agent_networks(point_id)
+    network_names = {network["id"]: network for network in networks}
+    history = await get_status_history(point_id)
+    icons = {"online": "🟢", "offline": "🔴", "unknown": "⚪"}
+    lines = [
+        f"📍 <b>{escape(point['point_name'])}</b>",
+        "📷 <b>Камери</b>",
+    ]
+
+    if camera_list:
+        for camera in camera_list:
+            event = await get_device_status(point_id, "camera", camera["id"])
+            status = event["status"] if event else "unknown"
+            line = f"{icons.get(status, '⚪')} {escape(camera['name'])}: <b>{device_status_label(event)}</b>"
+            if event:
+                line += f" · {format_agent_last_seen(event['checked_at'])} · {format_age(event['checked_at'])}"
+                if event.get("details"):
+                    line += f" — {escape(event['details'])}"
+            lines.append(line)
+    else:
+        lines.append("Камери не прив’язані.")
+
+    lines.extend(["", "📶 <b>Мережі Ergo</b>"])
+    if networks:
+        for network in networks:
+            event = await get_device_status(point_id, "router", network["id"])
+            status = event["status"] if event else "unknown"
+            line = (
+                f"{icons.get(status, '⚪')} {escape(network['label'])} "
+                f"({escape(network['model'])}): <b>{device_status_label(event)}</b>"
+            )
+            if event:
+                line += f" · {format_agent_last_seen(event['checked_at'])} · {format_age(event['checked_at'])}"
+                if event.get("details"):
+                    line += f" — {escape(event['details'])}"
+            lines.append(line)
+    else:
+        lines.append("Мережі для перевірки не додані.")
+
+    agent = await get_agent_status(point_id)
+    line = f"\n🔌 <b>Агент ESP32</b>\n{icons.get(agent['status'], '⚪')} Статус: <b>{agent['status'].upper()}</b>"
+    if agent["last_seen"]:
+        line += f" · звіт {format_agent_last_seen(agent['last_seen'])} · {format_age(agent['last_seen'])}"
+    lines.extend([line, "", "🕘 <b>Зміни статусу за 72 години</b>"])
+
+    if not history:
+        lines.append("Змін статусу ще немає.")
+    else:
+        previous_status = {}
+        for event in history:
+            device_key = (event["device_type"], event["device_ref"])
+            if previous_status.get(device_key) == event["status"]:
+                continue
+            previous_status[device_key] = event["status"]
+            if event["device_type"] == "camera":
+                device = f"Камера {cameras.get(str(event['device_ref']), '#' + str(event['device_ref']))}"
+            elif event["device_ref"] == "esp32:agent":
+                device = "Агент ESP32"
+            else:
+                network = network_names.get(event["device_ref"])
+                device = (
+                    f"Мережа {network['label']} ({network['model']})"
+                    if network
+                    else "Мережа Ergo"
+                )
+            entry = (
+                f"{icons.get(event['status'], '⚪')} <b>{device}</b> — "
+                f"{event['status'].upper()} · {format_agent_last_seen(event['checked_at'])} · {format_age(event['checked_at'])}"
+            )
+            if event.get("details"):
+                entry += f"\n  {escape(event['details'])}"
+            lines.append(entry)
+    return lines
+
+
+async def render_point_history(message: Message, point: dict, edit: bool = False) -> None:
+    lines = [
+        "📜 <b>Історія об’єкта</b>",
+        "Поточні статуси та зміни за 72 години · час за Києвом:",
+        "",
+    ]
+    lines.extend(await build_imou_history_lines())
+    lines.append("")
+    lines.extend(await build_point_history_lines(point))
+    chunks: list[str] = []
+    current: list[str] = []
+    size = 0
+    for line in lines:
+        if current and size + len(line) + 1 > 3800:
+            chunks.append("\n".join(current))
+            current, size = [], 0
+        current.append(line)
+        size += len(line) + 1
+    if current:
+        chunks.append("\n".join(current))
+
+    if edit:
+        try:
+            await message.edit_text(
+                chunks[0],
+                reply_markup=point_history_keyboard(point["point_id"]),
+                parse_mode="HTML",
+            )
+        except TelegramBadRequest as exc:
+            if "message is not modified" not in str(exc):
+                raise
+    else:
+        await message.answer(chunks[0], parse_mode="HTML")
+    for chunk in chunks[1:]:
+        await message.answer(chunk, parse_mode="HTML")
 
 
 def is_admin(message: Message) -> bool:
@@ -174,31 +359,31 @@ async def build_point_status_report(points: list[dict]) -> list[str]:
                 camera_status = event["status"] if event else "unknown"
                 lines.append(
                     f"  • {escape(camera['name'])}: "
-                    f"{icon_for(camera_status, '⚪')} <b>{camera_status.upper()}</b>"
-                    + (f" — {escape(event['details'])}" if event and event.get("details") else "")
+                    f"{icon_for(camera_status, '⚪')} <b>{device_status_label(event)}</b>"
+                    + (f" — {escape(event['details'])}" if event and event.get("details") and not event.get("stale") else "")
                 )
-        routers = await list_agent_networks(point_id)
-        statuses = {
-            item["device_ref"]: item for item in await get_agent_router_statuses(point_id)
-        }
-        for ergo in routers:
-            event = statuses.get(f"esp32:{ergo['id']}")
-            status = event["status"] if event else "unknown"
-            details = event["details"] if event else f"{ergo['label']} ({ergo['model']})"
+        agent = await get_agent_status(point_id)
+        agent_line = (
+            f"  🔌 Свисток ESP32: {icon_for(agent['status'], '⚪')} "
+            f"<b>{agent['status'].upper()}</b>"
+        )
+        if agent["last_seen"]:
+            agent_line += f" · звіт {format_agent_last_seen(agent['last_seen'])} за Києвом"
+        lines.append(agent_line)
+        for network in await list_agent_networks(point_id):
+            event = await get_device_status(point_id, "router", network["id"])
+            network_status = event["status"] if event else "unknown"
             lines.append(
-                f"  • {escape(details)}: "
-                f"{icon_for(status, '⚪')} <b>{status.upper()}</b>"
+                f"  • Мережа {escape(network['label'])}: "
+                f"{icon_for(network_status, '⚪')} <b>{device_status_label(event)}</b>"
+                + (f" · {format_age(event['checked_at'])}" if event else "")
             )
-        if not routers:
-            lines.append("  Ergo ще не додані до перевірки ESP32.")
-        elif not await get_agent_last_seen(point_id):
-            lines.append("  ESP32 Ergo агент ще не надсилав звіт.")
     return lines
 
 
 @router.message(Command("status"))
 @router.message(F.text == "📊 Стан системи")
-async def status_handler(message: Message, imou_client: ImouClient):
+async def status_handler(message: Message, imou_client: ImouClient, bot: Bot):
     if await deny_access(message):
         return
 
@@ -209,7 +394,7 @@ async def status_handler(message: Message, imou_client: ImouClient):
 
     await message.answer("🔄 Оновлюю статус камер через Imou...")
     try:
-        await run_monitoring_cycle(imou_client)
+        await run_monitoring_cycle(imou_client, bot=bot)
     except Exception:
         logger.exception("System status check failed")
         await message.answer("❌ Не вдалося перевірити камери через Imou.")
@@ -309,6 +494,7 @@ async def load_imou_devices():
 async def check_handler(
     message: Message,
     imou_client: ImouClient,
+    bot: Bot,
 ):
     if await deny_access(message):
         return
@@ -316,7 +502,7 @@ async def check_handler(
     await message.answer("🔄 Перевіряю прив’язані камери через Imou...")
 
     try:
-        await run_monitoring_cycle(imou_client)
+        await run_monitoring_cycle(imou_client, bot=bot)
         points = await list_points()
         lines = ["✅ <b>Перевірку завершено</b>", ""]
         lines.extend(await build_point_status_report(points))
@@ -363,35 +549,17 @@ async def history_handler(
 
         points = selected
 
-    lines = ["📜 <b>Історія перевірок</b>\n"]
-
-    for point in points:
-        history = await get_status_history(
-            point["point_id"],
-            limit=10,
-        )
-
-        lines.append(
-            f"\n📍 <b>{point['point_name']}</b>"
-        )
-
-        if not history:
-            lines.append("Немає записів.")
-            continue
-
-        for event in history:
-            icon = {
-                "online": "🟢",
-                "offline": "🔴",
-                "unknown": "⚪",
-            }.get(event["status"], "⚪")
-
-            lines.append(
-                f"{icon} {event['device_type']} "
-                f"#{event['device_ref']} — "
-                f"{event['status'].upper()}\n"
-                f"   {event['checked_at']}"
-            )
+    lines = [
+        "📜 <b>Історія подій</b>",
+        "Поточні статуси та зміни за 72 години · час за Києвом:",
+        "",
+    ]
+    lines.extend(await build_imou_history_lines())
+    lines.append("")
+    for index, point in enumerate(points):
+        if index:
+            lines.append("")
+        lines.extend(await build_point_history_lines(point))
 
     text = "\n".join(lines)
 
@@ -512,9 +680,7 @@ async def point_detail_callback(callback: CallbackQuery):
 
     cameras = await list_cameras(point_id)
     point_status = await get_point_status(point_id)
-    configured_routers = await list_agent_networks(point_id)
-    agent_routers = await get_agent_router_statuses(point_id)
-    agent_last_seen = await get_agent_last_seen(point_id)
+    agent = await get_agent_status(point_id)
     icon_for = {"online": "🟢", "offline": "🔴", "unknown": "⚪"}.get
 
     lines = [
@@ -534,26 +700,12 @@ async def point_detail_callback(callback: CallbackQuery):
         f"📷 <b>Камери ({len(cameras)})</b>",
     ])
 
-    lines.append("\n🔌 <b>Перевірки ESP32 біля Ergo</b>")
-    if configured_routers:
-        status_by_ref = {item["device_ref"]: item for item in agent_routers}
-        for ergo in configured_routers:
-            router_status = status_by_ref.get(f"esp32:{ergo['id']}")
-            status = router_status["status"] if router_status else "unknown"
-            details = (
-                router_status["details"] if router_status
-                else f"{ergo['label']} ({ergo['model']})"
-            )
-            lines.append(
-                f"• {escape(details)} — "
-                f"{icon_for(status, '⚪')} <b>{status.upper()}</b>"
-            )
-        if agent_last_seen:
-            lines.append(f"Останній звіт: {escape(agent_last_seen)} UTC")
-        else:
-            lines.append("Плата ще не надсилала звіт.")
-    else:
-        lines.append("Ergo ще не додані до перевірки ESP32.")
+    lines.append(
+        f"\n🔌 <b>Свисток ESP32:</b> "
+        f"{icon_for(agent['status'], '⚪')} <b>{agent['status'].upper()}</b>"
+    )
+    if agent["last_seen"]:
+        lines.append(f"Останній звіт: {format_agent_last_seen(agent['last_seen'])} за Києвом")
 
     if cameras:
         for camera in cameras:
@@ -561,10 +713,24 @@ async def point_detail_callback(callback: CallbackQuery):
             camera_status = camera_check["status"] if camera_check else "unknown"
             lines.append(
                 f"\n• <b>{escape(camera['name'])}</b>\n"
-                f"  Imou: {icon_for(camera_status, '⚪')} <b>{camera_status.upper()}</b>"
+                f"  Imou: {icon_for(camera_status, '⚪')} <b>{device_status_label(camera_check)}</b>"
             )
     else:
         lines.append("Камери не зареєстровані.")
+
+    networks = await list_agent_networks(point_id)
+    lines.extend(["", f"📶 <b>Мережі Ergo ({len(networks)})</b>"])
+    if networks:
+        for network in networks:
+            network_check = await get_device_status(point_id, "router", network["id"])
+            network_status = network_check["status"] if network_check else "unknown"
+            lines.append(
+                f"• <b>{escape(network['label'])}</b>: "
+                f"{icon_for(network_status, '⚪')} "
+                f"<b>{device_status_label(network_check)}</b>"
+            )
+    else:
+        lines.append("Мережі для перевірки не додані.")
 
     await callback.message.edit_text(
         "\n".join(lines),
@@ -597,9 +763,12 @@ async def agent_setup_callback(callback: CallbackQuery):
             return
         code = await create_agent_pairing_code(point_id)
         await callback.message.answer(
-            f"Підключення ESP32 до об’єкта «{escape(point['point_name'])}»\n\n"
-            "Код дійсний 30 хвилин і використовується один раз. Натисніть і "
-            "відпустіть BOOT на платі, під’єднайтесь до Wi-Fi, що починається з "
+            f"Підключення або переприв’язка ESP32 до об’єкта «{escape(point['point_name'])}»\n\n"
+            "Код дійсний 30 хвилин і використовується один раз. Якщо плата вже "
+            "працює, утримуйте BOOT 5 секунд і відпустіть. Якщо старий об’єкт "
+            "видалений, плата сама відкриє налаштування після відхилення старого токена. "
+            "Для нової плати натисніть і відпустіть BOOT, коли вона попросить налаштування. "
+            "Під’єднайтесь до Wi-Fi, що починається з "
             "<code>ERGO-SETUP-</code>, відкрийте "
             "<code>http://192.168.4.1</code>, введіть цей код та SSID і пароль "
             "однієї з Ergo-мереж, уже доданих до цього об’єкта. Плата отримає "
@@ -626,7 +795,7 @@ async def agent_networks_callback(callback: CallbackQuery):
     try:
         point_id = int(callback.data.split(":", 1)[1])
         networks = await list_agent_networks(point_id)
-        text = "📶 <b>Ergo, які ESP32 перевіряє для цього об’єкта</b>"
+        text = "📶 <b>Мережі, через які ESP32 надсилає heartbeat</b>"
         if networks:
             text += "\n\n" + "\n".join(
                 f"• {escape(item['label'])} — {escape(item['model'])} "
@@ -678,7 +847,7 @@ async def agent_network_delete_callback(callback: CallbackQuery):
         point_id = int(point_id_raw)
         await delete_agent_network(point_id, network_id)
         networks = await list_agent_networks(point_id)
-        text = "📶 <b>Ergo, які ESP32 перевіряє для цього об’єкта</b>"
+        text = "📶 <b>Мережі, через які ESP32 надсилає heartbeat</b>"
         if networks:
             text += "\n\n" + "\n".join(
                 f"• {escape(item['label'])} — {escape(item['model'])} "
@@ -713,47 +882,33 @@ async def point_history_callback(callback: CallbackQuery):
         await callback.answer("Об’єкт не знайдено.", show_alert=True)
         return
 
-    cameras = {str(c["id"]): c["name"] for c in await list_cameras(point_id)}
-    history = await get_status_history(point_id, limit=20)
-    lines = [f"📜 <b>Історія об’єкта «{escape(point['point_name'])}»</b>", ""]
-    if not history:
-        lines.append("Перевірок ще немає. Натисніть «Перевірити зараз», щоб отримати перші записи.")
-    else:
-        icons = {"online": "🟢", "offline": "🔴", "unknown": "⚪"}
-        for event in history:
-            device = (
-                f"Камера {cameras.get(str(event['device_ref']), '#' + str(event['device_ref']))}"
-                if event["device_type"] == "camera"
-                else "Ergo"
-            )
-            line = (
-                f"{icons.get(event['status'], '⚪')} <b>{device}</b> — "
-                f"{event['status'].upper()} · {escape(event['checked_at'])} UTC"
-            )
-            if event.get("details"):
-                line += f"\n  {escape(event['details'])}"
-            lines.append(line)
-
-    chunks: list[str] = []
-    current: list[str] = []
-    size = 0
-    for line in lines:
-        if current and size + len(line) + 1 > 3800:
-            chunks.append("\n".join(current))
-            current, size = [], 0
-        current.append(line)
-        size += len(line) + 1
-    if current:
-        chunks.append("\n".join(current))
-
-    await callback.message.edit_text(
-        chunks[0],
-        reply_markup=point_history_keyboard(point_id),
-        parse_mode="HTML",
-    )
-    for chunk in chunks[1:]:
-        await callback.message.answer(chunk, parse_mode="HTML")
+    await render_point_history(callback.message, point, edit=True)
     await callback.answer()
+
+
+@router.callback_query(F.data.startswith("point_history_check:"))
+async def point_history_check_callback(callback: CallbackQuery):
+    if callback.from_user.id not in get_settings().admin_ids:
+        await callback.answer("⛔ Немає доступу.", show_alert=True)
+        return
+    try:
+        point_id = int(callback.data.split(":", 1)[1])
+    except (ValueError, AttributeError):
+        await callback.answer("Некоректний ID об’єкта.", show_alert=True)
+        return
+
+    point = next((p for p in await list_points() if p["point_id"] == point_id), None)
+    if not point:
+        await callback.answer("Об’єкт не знайдено.", show_alert=True)
+        return
+
+    await callback.answer("Перевіряю камери через Imou…")
+    try:
+        await run_monitoring_cycle(ImouApiClient(), point_id=point_id, bot=callback.bot)
+    except Exception:
+        logger.exception("Manual camera check failed for point %s", point_id)
+        await callback.message.answer("❌ Не вдалося перевірити камери. Показую останні збережені статуси.")
+    await render_point_history(callback.message, point, edit=True)
 
 
 @router.callback_query(F.data.startswith("point_cameras:add:"))
@@ -890,7 +1045,7 @@ async def camera_detail_callback(callback: CallbackQuery):
     }.get(status, "⚪")
 
     checked_at = (
-        device_status["checked_at"]
+        f"{format_agent_last_seen(device_status['checked_at'])} за Києвом · {format_age(device_status['checked_at'])}"
         if device_status
         else "Перевірок ще не було"
     )
@@ -900,7 +1055,7 @@ async def camera_detail_callback(callback: CallbackQuery):
         f"Назва: <b>{escape(camera['name'])}</b>\n"
         f"Модель: {escape(camera['model'] or 'Не вказана')}\n"
         f"Imou ID: <code>{escape(camera['imou_device_id'] or 'Не вказано')}</code>\n\n"
-        f"Стан: {icon} <b>{status.upper()}</b>\n"
+        f"Стан: {icon} <b>{device_status_label(device_status)}</b>\n"
         f"Остання перевірка: {escape(checked_at)}",
         reply_markup=camera_detail_keyboard(point_id),
         parse_mode="HTML",
