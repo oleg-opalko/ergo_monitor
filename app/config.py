@@ -2,6 +2,7 @@
 from functools import lru_cache
 from pathlib import Path
 
+from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -21,6 +22,8 @@ class Settings(BaseSettings):
     agent_interval_seconds: int = 600
     telegram_bot_token: str = ""
     telegram_admin_ids: str = ""
+    web_username: str = ""
+    web_password: SecretStr = SecretStr("")
 
     database_path: Path = BASE_DIR / "data" / "monitor.db"
     database_backup_dir: Path = BASE_DIR / "data" / "backups"

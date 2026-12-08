@@ -10,6 +10,7 @@ from app.registry import (
     record_agent_network_statuses,
 )
 from app.monitors.notifications import notify_admins
+from app.web import dashboard_auth_middleware, register_dashboard_routes
 
 
 async def health(_: web.Request) -> web.Response:
@@ -93,12 +94,16 @@ async def report(request: web.Request) -> web.Response:
 
 
 def create_agent_app(bot=None) -> web.Application:
-    app = web.Application(client_max_size=4096)
+    app = web.Application(
+        client_max_size=4096,
+        middlewares=[dashboard_auth_middleware],
+    )
     app["bot"] = bot
     app.router.add_get("/api/agent/health", health)
     app.router.add_get("/api/agent/config", agent_config)
     app.router.add_post("/api/agent/enroll", enroll)
     app.router.add_post("/api/agent/report", report)
+    register_dashboard_routes(app)
     return app
 
 
