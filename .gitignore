@@ -5,7 +5,11 @@ __pycache__/
 .DS_Store
 data/imou_credentials.json
 data/imou_credentials.json.tmp
+data/*.db
+data/*.sqlite
+data/*.sqlite3
 data/backups/
+netwatch_api/*.sqlite3
 agent/config.py
 agent/ca.pem
 

@@ -50,8 +50,16 @@ def _write_credentials(credentials: dict[str, Any]) -> None:
     path.chmod(0o600)
 
 
-async def _request_access_token(app_id: str, app_secret: str) -> tuple[str, int]:
-    settings = get_settings()
+async def _request_access_token(
+    app_id: str,
+    app_secret: str,
+    *,
+    api_base_url: str | None = None,
+    timeout: int | None = None,
+) -> tuple[str, int]:
+    settings = get_settings() if api_base_url is None or timeout is None else None
+    api_base_url = api_base_url or settings.imou_api_base_url
+    timeout = timeout if timeout is not None else settings.request_timeout_seconds
     timestamp = int(time.time())
     nonce = str(uuid.uuid4())
     payload = {
@@ -66,9 +74,9 @@ async def _request_access_token(app_id: str, app_secret: str) -> tuple[str, int]
         "params": {},
     }
     try:
-        async with httpx.AsyncClient(timeout=settings.request_timeout_seconds) as client:
+        async with httpx.AsyncClient(timeout=timeout) as client:
             response = await client.post(
-                f"{settings.imou_api_base_url.rstrip('/')}/openapi/accessToken",
+                f"{api_base_url.rstrip('/')}/openapi/accessToken",
                 json=payload,
                 headers={"Content-Type": "application/json;charset=UTF-8"},
             )

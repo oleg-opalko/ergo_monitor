@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Devices · NetWatch</title>
+  <style>
+    :root { color-scheme: dark; --bg:#080c16; --panel:#111827; --panel2:#151f30; --line:#243044; --muted:#929db0; --text:#edf2fb; --blue:#1949ed; }
+    * { box-sizing:border-box; }
+    body { margin:0; background:var(--bg); color:var(--text); font:14px/1.45 Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; }
+    button,input,select { font:inherit; }
+    a { color:inherit; text-decoration:none; }
+    .shell { min-height:100vh; display:grid; grid-template-columns:232px minmax(0,1fr); }
+    .sidebar { background:#050817; border-right:1px solid #1c2637; display:flex; flex-direction:column; min-height:100vh; }
+    .brand { height:90px; padding:20px 25px; display:flex; align-items:center; gap:12px; border-bottom:1px solid #1c2637; }
+    .brand-mark { width:34px; height:34px; position:relative; border:2px solid #3989ff; transform:rotate(30deg); border-radius:9px; }
+    .brand-mark:before,.brand-mark:after { content:""; position:absolute; width:8px; height:8px; border:2px solid #52a2ff; border-radius:50%; background:#050817; }
+    .brand-mark:before { left:-6px; top:9px; }.brand-mark:after { right:-6px; bottom:6px; }
+    .brand-name { font-size:21px; font-weight:750; letter-spacing:-.4px; }.brand-sub { color:var(--muted); font-size:11px; margin-top:1px; }
+    .nav { padding:16px 13px; display:grid; gap:5px; }
+    .nav a,.nav .soon { min-height:43px; padding:0 13px; display:flex; align-items:center; gap:12px; border-radius:10px; color:#aeb9ca; }
+    .nav a:hover { background:#111a2c; color:#fff; }.nav a.active { background:var(--blue); color:#fff; }
+    .nav-icon { width:18px; text-align:center; font-size:17px; }.soon { opacity:.56; cursor:default; }
+    .account { margin-top:auto; border-top:1px solid #1c2637; padding:18px 20px; display:flex; align-items:center; gap:11px; }
+    .avatar { width:34px; height:34px; border-radius:50%; background:#1c2b45; display:grid; place-items:center; color:#b8d2ff; font-weight:700; }
+    .account-name { font-size:13px; font-weight:650; }.account-role { font-size:11px; color:var(--muted); }
+    .main { min-width:0; }
+    .topbar { height:62px; border-bottom:1px solid #1d2738; display:flex; align-items:center; gap:20px; padding:0 28px; background:#101725; }
+    .global-search { width:min(520px,70%); position:relative; }.global-search input,.table-search { width:100%; height:36px; border:1px solid #344156; border-radius:8px; background:#1a2535; color:var(--text); padding:0 13px 0 36px; outline:none; }
+    .global-search input:focus,.table-search:focus { border-color:#4b7cff; }.search-icon { position:absolute; left:12px; top:7px; color:#8995a9; font-size:16px; }
+    .top-actions { margin-left:auto; display:flex; align-items:center; gap:18px; color:#c4ccda; }.icon-button { border:0; color:inherit; background:transparent; font-size:18px; padding:5px; }.bell { position:relative; }.bell:after { content:""; position:absolute; right:1px; top:1px; width:6px; height:6px; border-radius:50%; background:#60718c; }
+    main.content { padding:27px 28px 40px; max-width:1600px; margin:0 auto; }
+    .page-head { display:flex; align-items:center; justify-content:space-between; gap:18px; margin-bottom:23px; }.page-head h1 { font-size:27px; margin:0; letter-spacing:-.5px; }.subtitle { color:var(--muted); margin:3px 0 0; }
+    .button { min-height:38px; padding:0 14px; border:0; border-radius:9px; background:#f7f8fb; color:#111827; font-weight:650; display:inline-flex; align-items:center; gap:8px; cursor:pointer; }.button:hover { background:#dce5f4; }
+    .button.secondary { border:1px solid #344156; background:#172234; color:#e3eaf5; }.button.secondary:hover { background:#223047; }
+    .head-actions { display:flex; gap:9px; }.message { padding:10px 13px; margin:0 0 14px; border:1px solid #315443; border-radius:8px; background:#11271f; color:#9aebbd; }
+    dialog { width:min(100% - 30px,440px); padding:0; color:var(--text); border:1px solid #344156; border-radius:14px; background:var(--panel); box-shadow:0 25px 80px #0009; }
+    dialog::backdrop { background:#02050bbd; backdrop-filter:blur(3px); }.dialog-head { padding:18px 20px; border-bottom:1px solid var(--line); display:flex; justify-content:space-between; align-items:center; }.dialog-head h2 { margin:0; font-size:17px; }.dialog-body { padding:18px 20px 20px; }.field { margin-bottom:15px; }.field label { display:block; color:#c6d0df; margin-bottom:6px; }.field input,.field select { width:100%; height:39px; padding:0 10px; border:1px solid #344156; border-radius:8px; background:#1a2535; color:var(--text); }.dialog-actions { display:flex; justify-content:flex-end; gap:9px; margin-top:20px; }.close-dialog { border:0; background:transparent; color:#aab6c8; font-size:22px; cursor:pointer; }
+    .metrics { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:14px; margin-bottom:20px; }.metric { min-height:100px; padding:16px; border:1px solid var(--line); background:var(--panel); border-radius:13px; display:flex; flex-direction:column; align-items:center; justify-content:center; }.metric-value { font-size:29px; line-height:1.15; font-weight:750; }.metric-label { color:var(--muted); margin-top:4px; font-size:13px; }.metric-blue .metric-value { color:#e8efff; }.metric-green .metric-value { color:#20d881; }.metric-cyan .metric-value { color:#4fb7ff; }.metric-amber .metric-value { color:#e9b72b; }
+    .panel { background:var(--panel); border:1px solid var(--line); border-radius:14px; overflow:hidden; }.panel-head { padding:18px 21px; display:flex; align-items:center; justify-content:space-between; gap:16px; }.panel-title { font-size:16px; font-weight:650; }.panel-subtitle { color:var(--muted); margin-top:1px; }.tools { display:flex; align-items:center; gap:8px; width:min(310px,50%); }.table-search { height:35px; }.filter-select { width:38px; height:35px; color:#d5deec; border:1px solid #344156; border-radius:8px; background:#1a2535; padding:0 6px; }
+    .table-wrap { overflow:auto; padding:0 12px 8px; }.device-table { width:100%; border-collapse:collapse; min-width:720px; }.device-table th { text-align:left; color:#9ca8bb; font-size:12px; font-weight:550; padding:13px 12px; border-bottom:1px solid var(--line); white-space:nowrap; }.device-table td { padding:12px; border-bottom:1px solid #202b3c; color:#d5dce8; white-space:nowrap; }.device-table tr:last-child td { border-bottom:0; }.device-table tbody tr:hover { background:#151f30; }
+    .device-cell { display:flex; align-items:center; gap:11px; color:#f1f4f9; font-weight:550; }.device-icon { width:29px; height:29px; display:grid; place-items:center; border-radius:8px; background:#14352c; color:#35d98b; font-size:15px; }.device-icon.camera { background:#302746; color:#bd9bff; }.device-icon.network_device { background:#183449; color:#65c8ff; }.device-icon.host { background:#263149; color:#bdcaff; }.device-icon.agent { background:#3a3020; color:#f5c75a; }
+    .badge { display:inline-flex; align-items:center; padding:3px 9px; border-radius:999px; font-size:11px; color:#d5deec; background:#263246; }.badge.online { color:#79e7ae; background:#153d2d; }.badge.offline { color:#ff9999; background:#482628; }.source-note { display:block; color:#8491a6; font-size:11px; margin-top:3px; }.empty { padding:48px 20px; text-align:center; color:var(--muted); }.empty strong { display:block; color:#e4eaf4; font-size:15px; margin-bottom:5px; }.footnote { margin:13px 3px 0; color:#8491a6; font-size:12px; }
+    @media(max-width:900px) { .shell { grid-template-columns:75px minmax(0,1fr); }.brand { justify-content:center; padding:15px; }.brand-copy,.nav-label,.account-copy { display:none; }.nav { padding:14px 9px; }.nav a,.nav .soon { justify-content:center; padding:0; }.account { justify-content:center; padding:15px 8px; }.metrics { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+    @media(max-width:600px) { .shell { display:block; }.sidebar { min-height:0; height:60px; position:sticky; top:0; z-index:3; flex-direction:row; align-items:center; border-right:0; border-bottom:1px solid #1c2637; }.brand { height:60px; border:0; }.brand-mark { width:28px; height:28px; }.nav { margin-left:auto; display:flex; padding:0 10px; }.nav a,.nav .soon { width:38px; min-height:38px; }.nav a:not(.active),.nav .soon { display:none; }.account { display:none; }.topbar { height:54px; padding:0 14px; }.top-actions { gap:8px; }.content { padding:20px 14px 30px!important; }.page-head { align-items:flex-start; }.page-head h1 { font-size:24px; }.metrics { gap:9px; }.metric { min-height:84px; }.metric-value { font-size:24px; }.panel-head { align-items:flex-start; flex-direction:column; }.tools { width:100%; }.button { padding:0 10px; font-size:12px; } }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <a class="brand" href="/" aria-label="NetWatch home">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span class="brand-copy"><span class="brand-name">NetWatch</span><span class="brand-sub">Network Platform</span></span>
+      </a>
+      <nav class="nav" aria-label="Main navigation">
+        <span class="soon" title="Coming soon"><span class="nav-icon">▦</span><span class="nav-label">Dashboard</span></span>
+        <a href="/" class="active"><span class="nav-icon">▦</span><span class="nav-label">Devices</span></a>
+        <span class="soon" title="Coming soon"><span class="nav-icon">⌁</span><span class="nav-label">Analytics</span></span>
+        <span class="soon" title="Coming soon"><span class="nav-icon">♧</span><span class="nav-label">Topology</span></span>
+        <a href="{% url 'imou-settings' %}"><span class="nav-icon">⚙</span><span class="nav-label">Settings</span></a>
+      </nav>
+      <div class="account"><span class="avatar">{{ user_label|first|upper }}</span><span class="account-copy"><span class="account-name">{{ user_label }}</span><span class="account-role">NetWatch user</span></span></div>
+    </aside>
+    <div class="main">
+      <header class="topbar">
+        <label class="global-search"><span class="search-icon">⌕</span><input class="device-search" type="search" placeholder="Search devices, networks, or alerts…" aria-label="Search devices"></label>
+        <div class="top-actions"><button class="icon-button" type="button" aria-label="Display options">☼</button><button class="icon-button bell" type="button" aria-label="Notifications">♧</button></div>
+      </header>
+      <main class="content">
+        {% if messages %}{% for message in messages %}<div class="message" role="status">{{ message }}</div>{% endfor %}{% endif %}
+        <div class="page-head"><div><h1>Devices</h1><p class="subtitle">Manage and monitor your network devices</p></div>
+          <div class="head-actions">{% if can_manage_sites %}<button class="button secondary" type="button" data-open-dialog="add-site-dialog">＋ Add Site</button>{% endif %}
+          {% if can_manage_devices %}<button class="button" type="button" data-open-dialog="add-device-dialog">＋ Add Device</button>{% endif %}</div>
+        </div>
+        <section class="metrics" aria-label="Device summary">
+          <article class="metric metric-blue"><div class="metric-value">{{ device_count }}</div><div class="metric-label">Total Devices</div></article>
+          <article class="metric metric-green"><div class="metric-value">{{ online_count }}</div><div class="metric-label">Online</div></article>
+          <article class="metric metric-amber"><div class="metric-value">{{ unknown_count }}</div><div class="metric-label">Unknown</div></article>
+          <article class="metric metric-cyan"><div class="metric-value">{{ offline_count }}</div><div class="metric-label">Offline</div></article>
+        </section>
+        <section class="panel" aria-labelledby="device-list-title">
+          <div class="panel-head"><div><div class="panel-title" id="device-list-title">Device List</div><div class="panel-subtitle">Devices in organizations where you are a member</div></div>
+            <div class="tools"><label class="global-search"><span class="search-icon">⌕</span><input class="table-search device-search" type="search" placeholder="Search devices…" aria-label="Filter device list"></label>
+              <select class="filter-select" id="kind-filter" aria-label="Filter by device type"><option value="">☰</option><option value="camera">Camera</option><option value="network_device">Network device</option><option value="host">Host</option><option value="agent">Agent</option></select>
+            </div>
+          </div>
+          {% if devices %}
+          <div class="table-wrap"><table class="device-table"><thead><tr><th>Device</th><th>Type</th><th>Site</th><th>Organization</th><th>Status</th><th>Last Check</th><th>Actions</th></tr></thead>
+            <tbody id="device-rows">{% for device in devices %}<tr data-kind="{{ device.kind }}" data-search="{{ device.name }} {{ device.get_kind_display }} {{ device.site.name }} {{ device.site.organization.name }}">
+              <td><span class="device-cell"><span class="device-icon {{ device.kind }}">{% if device.kind == 'camera' %}◉{% elif device.kind == 'network_device' %}⌁{% elif device.kind == 'host' %}▣{% else %}⌘{% endif %}</span>{{ device.name }}</span></td>
+              <td>{{ device.get_kind_display }}</td><td>{{ device.site.name }}</td><td>{{ device.site.organization.name }}</td><td><span class="badge {{ device.dashboard_status }}">{{ device.dashboard_status|title }}</span><span class="source-note">{{ device.dashboard_source }}</span></td><td>{% if device.latest_checked_at %}{{ device.latest_checked_at|date:"M j, H:i" }}{% else %}—{% endif %}</td>
+              <td>{% if request.user.is_staff %}<a href="{% url 'admin:monitoring_device_change' device.pk %}" aria-label="Edit {{ device.name }}">⋮</a>{% else %}—{% endif %}</td>
+            </tr>{% endfor %}</tbody></table></div>
+          {% else %}<div class="empty"><strong>No devices yet</strong>Add an organization, site, and devices in Settings to get started.</div>{% endif %}
+        </section>
+        <p class="footnote">Status reflects the latest configured check and its source. Unknown means no recent result; it does not mean the device is offline.</p>
+      </main>
+    </div>
+  </div>
+  {% if can_manage_sites %}
+  <dialog id="add-site-dialog" aria-labelledby="add-site-title"><div class="dialog-head"><h2 id="add-site-title">Add site</h2><button class="close-dialog" type="button" data-close-dialog aria-label="Close">×</button></div>
+    <form class="dialog-body" method="post" action="{% url 'create-site' %}">{% csrf_token %}
+      <div class="field"><label for="site-organization">Organization</label><select id="site-organization" name="organization" required>{% for organization in manageable_organizations %}<option value="{{ organization.pk }}">{{ organization.name }}</option>{% endfor %}</select></div>
+      <div class="field"><label for="site-name">Site name</label><input id="site-name" name="name" maxlength="160" required></div>
+      <div class="field"><label for="site-location">Location <span class="panel-subtitle">(optional)</span></label><input id="site-location" name="location" maxlength="255"></div>
+      <div class="dialog-actions"><button class="button secondary" type="button" data-close-dialog>Cancel</button><button class="button" type="submit">Create site</button></div>
+    </form>
+  </dialog>
+  {% endif %}
+  {% if can_manage_devices %}
+  <dialog id="add-device-dialog" aria-labelledby="add-device-title"><div class="dialog-head"><h2 id="add-device-title">Add device</h2><button class="close-dialog" type="button" data-close-dialog aria-label="Close">×</button></div>
+    <form class="dialog-body" method="post" action="{% url 'create-device' %}">{% csrf_token %}
+      <div class="field"><label for="device-site">Site</label><select id="device-site" name="site" required>{% for site in manageable_sites %}<option value="{{ site.pk }}">{{ site.organization.name }} · {{ site.name }}</option>{% endfor %}</select></div>
+      <div class="field"><label for="device-name">Device name</label><input id="device-name" name="name" maxlength="160" required></div>
+      <div class="field"><label for="device-kind">Type</label><select id="device-kind" name="kind" required>{% for value,label in device_kinds %}<option value="{{ value }}">{{ label }}</option>{% endfor %}</select></div>
+      <div class="field"><label for="device-external-id">Imou camera ID <span class="panel-subtitle">(optional; enables a 10-minute Imou Cloud check)</span></label><input id="device-external-id" name="external_id" maxlength="160"></div>
+      <div class="dialog-actions"><button class="button secondary" type="button" data-close-dialog>Cancel</button><button class="button" type="submit">Create device</button></div>
+    </form>
+  </dialog>
+  {% endif %}
+  <script>
+    const searches = [...document.querySelectorAll(".device-search")];
+    const kindFilter = document.querySelector("#kind-filter");
+    const rows = [...document.querySelectorAll("#device-rows tr")];
+    function filterDevices() {
+      const query = (searches[0]?.value || "").trim().toLowerCase();
+      const kind = kindFilter?.value || "";
+      rows.forEach(row => {
+        const matchesText = row.dataset.search.toLowerCase().includes(query);
+        row.hidden = !matchesText || (kind && row.dataset.kind !== kind);
+      });
+    }
+    searches.forEach(input => input.addEventListener("input", () => {
+      searches.forEach(other => { if (other !== input) other.value = input.value; });
+      filterDevices();
+    }));
+    kindFilter?.addEventListener("change", filterDevices);
+    document.querySelectorAll("[data-open-dialog]").forEach(button => button.addEventListener("click", () => {
+      document.getElementById(button.dataset.openDialog)?.showModal();
+    }));
+    document.querySelectorAll("[data-close-dialog]").forEach(button => button.addEventListener("click", () => {
+      button.closest("dialog")?.close();
+    }));
+  </script>
+</body>
+</html>

@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Imou Settings · NetWatch</title>
+  <style>
+    * { box-sizing:border-box; }
+    body { margin:0; min-height:100vh; background:#080c16; color:#edf2fb; font:14px/1.5 system-ui,sans-serif; }
+    header { padding:18px 28px; background:#101725; border-bottom:1px solid #1d2738; }
+    main { width:min(100% - 32px,760px); margin:36px auto; }
+    a { color:#a9c2ff; text-decoration:none; }
+    h1 { margin:0 0 6px; font-size:28px; }
+    p, .muted { color:#929db0; }
+    .card { margin-top:20px; padding:22px; border:1px solid #243044; border-radius:12px; background:#111827; }
+    .organization { display:flex; justify-content:space-between; gap:16px; padding:10px 0; border-bottom:1px solid #243044; }
+    .organization:last-child { border-bottom:0; }
+    label { display:block; margin:15px 0 6px; }
+    input, select { width:100%; min-height:40px; padding:8px 10px; border:1px solid #344156; border-radius:8px; background:#1a2535; color:#edf2fb; }
+    button { margin-top:18px; min-height:40px; padding:0 16px; border:0; border-radius:8px; background:#1949ed; color:white; font-weight:650; cursor:pointer; }
+    .messages { padding:10px 12px; border:1px solid #315443; border-radius:8px; color:#9aebbd; }
+    .errorlist { color:#ff9292; }
+  </style>
+</head>
+<body>
+  <header><a href="{% url 'devices-dashboard' %}">NetWatch</a> · Settings</header>
+  <main>
+    <a href="{% url 'devices-dashboard' %}">← Devices</a>
+    <h1>Imou integration</h1>
+    <p>Manage the Imou connection for organizations you belong to.</p>
+
+    {% for message in messages %}<p class="messages" role="status">{{ message }}</p>{% endfor %}
+
+    <section class="card" aria-labelledby="organizations-title">
+      <h2 id="organizations-title">Organizations</h2>
+      {% for organization in organizations %}
+        <div class="organization">
+          <strong>{{ organization.name }}</strong>
+          <span>{% if organization.imou_configured %}Configured{% else %}Not configured{% endif %}</span>
+        </div>
+      {% empty %}
+        <p class="muted">You do not belong to an active organization yet.</p>
+      {% endfor %}
+    </section>
+
+    {% if can_manage %}
+    <section class="card" aria-labelledby="credentials-title">
+      <h2 id="credentials-title">Configure credentials</h2>
+      <p>Credentials are encrypted before storage and will not be shown again. Saving does not contact Imou.</p>
+      <form method="post">
+        {% csrf_token %}
+        {{ form.non_field_errors }}
+        <label for="{{ form.organization.id_for_label }}">Organization</label>
+        {{ form.organization }}{{ form.organization.errors }}
+        <label for="{{ form.app_id.id_for_label }}">Imou App ID</label>
+        {{ form.app_id }}{{ form.app_id.errors }}
+        <label for="{{ form.app_secret.id_for_label }}">Imou App Secret</label>
+        {{ form.app_secret }}{{ form.app_secret.errors }}
+        <button type="submit">Save credentials</button>
+      </form>
+    </section>
+    {% else %}
+      <p class="muted">Ask an organization Owner or Admin to configure Imou credentials.</p>
+    {% endif %}
+
+    {% if request.user.is_staff %}<p><a href="/admin/">Platform administration</a></p>{% endif %}
+  </main>
+</body>
+</html>

@@ -38,13 +38,16 @@ def calculate_sign(timestamp: int, nonce: str, app_secret: str) -> str:
 
 
 class ImouApiClient:
-    def __init__(self):
-        self.settings = get_settings()
+    def __init__(self, credentials_provider=None, *, base_url=None, timeout=None):
+        settings = None
+        if base_url is None or timeout is None:
+            settings = get_settings()
+        self.settings = settings
         self.base_url = (
-            self.settings.imou_api_base_url.rstrip("/")
-        )
-
-        self.timeout = self.settings.request_timeout_seconds
+            base_url if base_url is not None else settings.imou_api_base_url
+        ).rstrip("/")
+        self.timeout = timeout if timeout is not None else settings.request_timeout_seconds
+        self.credentials_provider = credentials_provider
         self._devices_cache: dict[str, dict[str, Any]] | None = None
         self._cache_error: str | None = None
 
@@ -54,10 +57,16 @@ class ImouApiClient:
         params: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
 
-        from app.monitors.imou_auth import get_valid_credentials
         url = f"{self.base_url}/openapi/{method}"
         for attempt in range(2):
-            credentials = await get_valid_credentials(force_refresh=attempt == 1)
+            if self.credentials_provider is None:
+                from app.monitors.imou_auth import get_valid_credentials
+
+                credentials = await get_valid_credentials(force_refresh=attempt == 1)
+            else:
+                credentials = await self.credentials_provider.get_valid_credentials(
+                    force_refresh=attempt == 1
+                )
             timestamp = int(time.time())
             nonce = str(uuid.uuid4())
             request_params = dict(params or {})
